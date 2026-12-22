@@ -1,0 +1,1670 @@
+use crate::assets::Assets;
+use crate::k8s::actions::{apply_yaml, delete_resource, restart_rollout, scale_resource, set_node_unschedulable, trigger_cronjob};
+use crate::k8s::contexts::{ClusterPool, KubeContextInfo, load_contexts};
+use crate::k8s::portforward::PortForwardManager;
+use crate::k8s::resources::{CrdSpec, ResourceSpec, find_spec_by_path};
+use crate::k8s::runtime;
+use crate::k8s::terminal::TerminalTarget;
+use crate::k8s::watcher::{fetch_crds, fetch_namespaces};
+use crate::preferences::{Preferences, StartupBehaviour, Workspace};
+use crate::theme::{ThemeMode, ThemePalette};
+use crate::ui::components::icon_svg;
+use crate::ui::text_input::{TextInputEvent, register_input_keybindings};
+use crate::views::explorer::{SidebarAction, SidebarState, render_explorer_shell};
+use crate::views::health::{HealthAction, HealthView};
+use crate::views::home::{HomeAction, HomeView};
+use crate::views::modals::{ModalAction, ModalState, command_palette_entries, render_modal_overlay};
+use crate::views::resource_detail::{DetailAction, ResourceDetailView};
+use crate::views::resource_list::{ListAction, ResourceListView};
+use crate::views::resources_overview::ResourcesOverviewView;
+use crate::views::terminal_dock::TerminalDock;
+use crate::views::types::{ActiveModal, DeleteTarget, DetailSubTab, Route, TabContent, Toast, ToastKind, YAML_TEMPLATES};
+use gpui::{
+    App, Bounds, Context, Entity, Focusable, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point,
+    prelude::*, px, size,
+};
+use gpui_platform::application;
+use std::time::{Duration, Instant};
+
+actions!(
+    skiff_app,
+    [
+        OpenCommandPalette,
+        OpenCreateResource,
+        DuplicateTab,
+        CloseTab,
+        NextTab,
+        PrevTab,
+        TabBack,
+        TabForward,
+        GoHomeAction,
+        FocusSearch,
+        RefreshActive,
+        ToggleTerminal,
+        OpenSettings,
+        OpenShortcuts,
+        SwitchTab1,
+        SwitchTab2,
+        SwitchTab3,
+        SwitchTab4,
+        SwitchTab5,
+        SwitchTab6,
+        SwitchTab7,
+        SwitchTab8,
+        SwitchTab9,
+        QuitApp,
+    ]
+);
+
+pub struct OpenTab {
+    pub history: Vec<TabContent>,
+    pub history_idx: usize,
+    pub namespaces: Vec<String>,
+    pub health: Option<Entity<HealthView>>,
+    pub resources: Option<Entity<ResourcesOverviewView>>,
+    pub list: Option<Entity<ResourceListView>>,
+    pub detail: Option<Entity<ResourceDetailView>>,
+}
+
+impl OpenTab {
+    fn current_content(&self) -> &TabContent {
+        &self.history[self.history_idx]
+    }
+}
+
+pub struct SkiffApp {
+    pub prefs: Preferences,
+    contexts: Vec<KubeContextInfo>,
+    pool: ClusterPool,
+    port_forwards: PortForwardManager,
+    route: Route,
+    active_contexts: Vec<String>,
+    available_namespaces: Vec<String>,
+    crds: Vec<CrdSpec>,
+    tabs: Vec<OpenTab>,
+    active_tab_idx: usize,
+    pub sidebar: SidebarState,
+    home_view: Entity<HomeView>,
+    terminal_dock: Entity<TerminalDock>,
+    pub active_modal: Option<ActiveModal>,
+    pub modal_state: ModalState,
+    toasts: Vec<Toast>,
+    pending_g_chord: Option<Instant>,
+    theme: ThemePalette,
+    focus_handle: gpui::FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl SkiffApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let prefs = Preferences::load();
+        let theme = ThemePalette::for_mode(prefs.theme, window.appearance());
+        let contexts = load_contexts(prefs.kubeconfigs.as_deref());
+        let pool = ClusterPool::new(&contexts);
+        let home_view = cx.new(|cx| HomeView::new(theme, cx));
+        let terminal_dock = cx.new(|cx| TerminalDock::new(theme, cx));
+        let modal_state = ModalState::new(theme, cx);
+        let sidebar = SidebarState::new(theme, cx);
+
+        let subs = vec![
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if this.prefs.theme == ThemeMode::Auto {
+                    this.refresh_theme(window, cx);
+                }
+            }),
+            cx.subscribe_in(&modal_state.cmd_input, window, |this, _, ev: &TextInputEvent, window, cx| {
+                match ev {
+                    TextInputEvent::Changed(_) => {
+                        this.modal_state.cmd_selected_idx = 0;
+                        cx.notify();
+                    }
+                    TextInputEvent::Escaped => {
+                        this.active_modal = None;
+                        cx.notify();
+                    }
+                    TextInputEvent::Submitted(_) => {
+                        this.execute_selected_command_palette(window, cx);
+                    }
+                }
+            }),
+            cx.subscribe(&sidebar.crd_filter_input, |this, _, ev: &TextInputEvent, cx| match ev {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Escaped => {
+                    this.sidebar.crd_filter_input.update(cx, |i, cx| i.clear(cx));
+                    cx.notify();
+                }
+                TextInputEvent::Submitted(_) => {}
+            }),
+            cx.subscribe_in(&modal_state.ws_name_input, window, |this, _, ev: &TextInputEvent, window, cx| {
+                match ev {
+                    TextInputEvent::Escaped => {
+                        this.active_modal = None;
+                        cx.notify();
+                    }
+                    TextInputEvent::Submitted(name) => {
+                        let trimmed = name.trim().to_string();
+                        if !trimmed.is_empty() {
+                            if let Some(ActiveModal::WorkspaceEditor { existing, contexts }) = this.active_modal.clone() {
+                                this.handle_modal_action(
+                                    ModalAction::SaveWorkspace {
+                                        id: existing.map(|w| w.id),
+                                        name: trimmed,
+                                        contexts,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    TextInputEvent::Changed(_) => {}
+                }
+            }),
+            cx.subscribe(&modal_state.pf_local_input, |this, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Escaped) {
+                    this.active_modal = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&modal_state.pf_target_input, |this, _, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Escaped) {
+                    this.active_modal = None;
+                    cx.notify();
+                }
+            }),
+        ];
+
+        let mut app = Self {
+            prefs,
+            contexts,
+            pool,
+            port_forwards: PortForwardManager::default(),
+            route: Route::Home,
+            active_contexts: Vec::new(),
+            available_namespaces: Vec::new(),
+            crds: Vec::new(),
+            tabs: Vec::new(),
+            active_tab_idx: 0,
+            sidebar,
+            home_view,
+            terminal_dock,
+            active_modal: None,
+            modal_state,
+            toasts: Vec::new(),
+            pending_g_chord: None,
+            theme,
+            focus_handle: cx.focus_handle(),
+            _subs: subs,
+        };
+
+        if app.prefs.startup_behaviour == StartupBehaviour::PreviousContext
+            && !app.prefs.last_contexts.is_empty()
+        {
+            let valid: Vec<String> = app
+                .prefs
+                .last_contexts
+                .iter()
+                .filter(|name| app.contexts.iter().any(|c| &c.name == *name))
+                .cloned()
+                .collect();
+            if !valid.is_empty() {
+                app.open_contexts(valid, cx);
+            }
+        }
+
+        app
+    }
+
+    fn refresh_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let t = ThemePalette::for_mode(self.prefs.theme, window.appearance());
+        self.theme = t;
+        self.home_view.update(cx, |v, cx| v.sync_theme(t, cx));
+        self.terminal_dock.update(cx, |v, cx| {
+            v.theme = t;
+            cx.notify();
+        });
+        self.modal_state.sync_theme(t, cx);
+        self.sidebar.sync_theme(t, cx);
+        for tab in &self.tabs {
+            if let Some(h) = &tab.health {
+                h.update(cx, |v, cx| v.sync_theme(t, cx));
+            }
+            if let Some(r) = &tab.resources {
+                r.update(cx, |v, cx| v.sync_theme(t, cx));
+            }
+            if let Some(l) = &tab.list {
+                l.update(cx, |v, cx| v.sync_theme(t, cx));
+            }
+            if let Some(d) = &tab.detail {
+                d.update(cx, |v, cx| v.sync_theme(t, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toast(&mut self, kind: ToastKind, title: impl Into<String>, message: Option<String>, cx: &mut Context<Self>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let id_rm = id.clone();
+        self.toasts.push(Toast {
+            id,
+            kind,
+            title: title.into(),
+            message,
+            created_at: Instant::now(),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(3500)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.toasts.retain(|t| t.id != id_rm);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_contexts(&mut self, contexts: Vec<String>, cx: &mut Context<Self>) {
+        if contexts.is_empty() {
+            return;
+        }
+        self.active_contexts = contexts.clone();
+        self.prefs.last_contexts = contexts;
+        self.prefs.save();
+        self.route = Route::Explorer;
+        self.tabs.clear();
+        self.active_tab_idx = 0;
+
+        let initial_path = self.prefs.initial_view.path().to_string();
+        if let Some(content) = self.content_for_path(&initial_path) {
+            self.open_in_new_tab(content, Vec::new(), true, cx);
+        }
+        self.load_metadata_for_active_contexts(cx);
+        cx.notify();
+    }
+
+    fn load_metadata_for_active_contexts(&mut self, cx: &mut Context<Self>) {
+        let pool_ns = self.pool.clone();
+        let ctxs_ns = self.active_contexts.clone();
+        let (ns_tx, ns_rx) = async_channel::bounded(1);
+        runtime::spawn(async move {
+            let nss = fetch_namespaces(&pool_ns, &ctxs_ns).await;
+            let _ = ns_tx.send(nss).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(nss) = ns_rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.available_namespaces = nss.clone();
+                    for tab in &this.tabs {
+                        if let Some(h) = &tab.health {
+                            h.update(cx, |v, cx| v.set_available_namespaces(nss.clone(), cx));
+                        }
+                        if let Some(r) = &tab.resources {
+                            r.update(cx, |v, cx| v.set_available_namespaces(nss.clone(), cx));
+                        }
+                        if let Some(l) = &tab.list {
+                            l.update(cx, |v, cx| v.set_available_namespaces(nss.clone(), cx));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
+        let pool_crd = self.pool.clone();
+        let ctxs_crd = self.active_contexts.clone();
+        let (crd_tx, crd_rx) = async_channel::bounded(1);
+        runtime::spawn(async move {
+            let crds = fetch_crds(&pool_crd, &ctxs_crd).await;
+            let _ = crd_tx.send(crds).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(crds) = crd_rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.crds = crds;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn content_for_path(&self, path: &str) -> Option<TabContent> {
+        if path == "health" {
+            Some(TabContent::Health)
+        } else if path == "resources" {
+            Some(TabContent::ResourcesOverview)
+        } else {
+            find_spec_by_path(path, &self.crds).map(|spec| TabContent::List { spec })
+        }
+    }
+
+    fn instantiate_view_into_tab(
+        &self,
+        tab: &mut OpenTab,
+        content: &TabContent,
+        cx: &mut Context<Self>,
+    ) {
+        tab.health = None;
+        tab.resources = None;
+        tab.list = None;
+        tab.detail = None;
+
+        let pool = self.pool.clone();
+        let ctxs = self.active_contexts.clone();
+        let nss = tab.namespaces.clone();
+        let avail = self.available_namespaces.clone();
+        let theme = self.theme;
+
+        match content {
+            TabContent::Health => {
+                tab.health = Some(cx.new(|cx| HealthView::new(pool, ctxs, nss, avail, theme, cx)));
+            }
+            TabContent::ResourcesOverview => {
+                tab.resources = Some(cx.new(|cx| ResourcesOverviewView::new(pool, ctxs, nss, avail, theme, cx)));
+            }
+            TabContent::List { spec } => {
+                let sp = spec.clone();
+                tab.list = Some(cx.new(|cx| ResourceListView::new(sp, pool, ctxs, nss, avail, theme, cx)));
+            }
+            TabContent::Detail { context, namespace, name, spec, initial_subtab } => {
+                let (c, ns, nm, sp, st) = (context.clone(), namespace.clone(), name.clone(), spec.clone(), *initial_subtab);
+                tab.detail = Some(cx.new(|cx| ResourceDetailView::new(pool, c, ns, nm, sp, st, theme, cx)));
+            }
+        }
+    }
+
+    fn navigate_current_tab(&mut self, content: TabContent, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            self.open_in_new_tab(content, Vec::new(), true, cx);
+            return;
+        }
+        let idx = self.active_tab_idx;
+        let namespaces = self.tabs[idx].namespaces.clone();
+        let mut new_tab = OpenTab {
+            history: self.tabs[idx].history[..=self.tabs[idx].history_idx].to_vec(),
+            history_idx: self.tabs[idx].history_idx,
+            namespaces,
+            health: None,
+            resources: None,
+            list: None,
+            detail: None,
+        };
+        if new_tab.history[new_tab.history_idx].path() != content.path() {
+            new_tab.history.push(content.clone());
+            new_tab.history_idx = new_tab.history.len() - 1;
+        } else {
+            new_tab.history[new_tab.history_idx] = content.clone();
+        }
+        self.instantiate_view_into_tab(&mut new_tab, &content, cx);
+        self.tabs[idx] = new_tab;
+        cx.notify();
+    }
+
+    fn open_in_new_tab(
+        &mut self,
+        content: TabContent,
+        namespaces: Vec<String>,
+        switch_to: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tab = OpenTab {
+            history: vec![content.clone()],
+            history_idx: 0,
+            namespaces,
+            health: None,
+            resources: None,
+            list: None,
+            detail: None,
+        };
+        self.instantiate_view_into_tab(&mut tab, &content, cx);
+        self.tabs.push(tab);
+        if switch_to {
+            self.active_tab_idx = self.tabs.len() - 1;
+        }
+        cx.notify();
+    }
+
+    fn duplicate_active_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(cur) = self.tabs.get(self.active_tab_idx) {
+            let content = cur.current_content().clone();
+            let nss = cur.namespaces.clone();
+            self.open_in_new_tab(content, nss, true, cx);
+        }
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        let idx = self.active_tab_idx;
+        if let Some(tab) = self.tabs.get(idx) {
+            if tab.history_idx == 0 {
+                return;
+            }
+            let next_hi = tab.history_idx - 1;
+            let content = tab.history[next_hi].clone();
+            let history = tab.history.clone();
+            let namespaces = tab.namespaces.clone();
+            let mut updated = OpenTab {
+                history,
+                history_idx: next_hi,
+                namespaces,
+                health: None,
+                resources: None,
+                list: None,
+                detail: None,
+            };
+            self.instantiate_view_into_tab(&mut updated, &content, cx);
+            self.tabs[idx] = updated;
+            cx.notify();
+        }
+    }
+
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
+        let idx = self.active_tab_idx;
+        if let Some(tab) = self.tabs.get(idx) {
+            if tab.history_idx + 1 >= tab.history.len() {
+                return;
+            }
+            let next_hi = tab.history_idx + 1;
+            let content = tab.history[next_hi].clone();
+            let history = tab.history.clone();
+            let namespaces = tab.namespaces.clone();
+            let mut updated = OpenTab {
+                history,
+                history_idx: next_hi,
+                namespaces,
+                health: None,
+                resources: None,
+                list: None,
+                detail: None,
+            };
+            self.instantiate_view_into_tab(&mut updated, &content, cx);
+            self.tabs[idx] = updated;
+            cx.notify();
+        }
+    }
+
+    fn set_active_tab_namespaces(&mut self, namespaces: Vec<String>, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            tab.namespaces = namespaces.clone();
+            let ctxs = self.active_contexts.clone();
+            if let Some(h) = &tab.health {
+                h.update(cx, |v, cx| v.update_scope(ctxs.clone(), namespaces.clone(), cx));
+            }
+            if let Some(r) = &tab.resources {
+                r.update(cx, |v, cx| v.update_scope(ctxs.clone(), namespaces.clone(), cx));
+            }
+            if let Some(l) = &tab.list {
+                l.update(cx, |v, cx| v.update_scope(ctxs, namespaces, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn sync_all_tabs_contexts(&mut self, cx: &mut Context<Self>) {
+        let ctxs = self.active_contexts.clone();
+        for tab in &self.tabs {
+            let nss = tab.namespaces.clone();
+            if let Some(h) = &tab.health {
+                h.update(cx, |v, cx| v.update_scope(ctxs.clone(), nss.clone(), cx));
+            }
+            if let Some(r) = &tab.resources {
+                r.update(cx, |v, cx| v.update_scope(ctxs.clone(), nss.clone(), cx));
+            }
+            if let Some(l) = &tab.list {
+                l.update(cx, |v, cx| v.update_scope(ctxs.clone(), nss.clone(), cx));
+            }
+        }
+    }
+
+    fn open_nav_path(&mut self, path: &str, new_tab: bool, cx: &mut Context<Self>) {
+        let Some(content) = self.content_for_path(path) else {
+            return;
+        };
+        if new_tab {
+            let nss = self.tabs.get(self.active_tab_idx).map(|t| t.namespaces.clone()).unwrap_or_default();
+            self.open_in_new_tab(content, nss, true, cx);
+        } else {
+            self.navigate_current_tab(content, cx);
+        }
+    }
+
+    fn open_detail(
+        &mut self,
+        context: String,
+        namespace: Option<String>,
+        name: String,
+        spec: ResourceSpec,
+        subtab: DetailSubTab,
+        new_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let content = TabContent::Detail {
+            context,
+            namespace,
+            name,
+            spec,
+            initial_subtab: subtab,
+        };
+        if new_tab {
+            let nss = self.tabs.get(self.active_tab_idx).map(|t| t.namespaces.clone()).unwrap_or_default();
+            self.open_in_new_tab(content, nss, true, cx);
+        } else {
+            self.navigate_current_tab(content, cx);
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        if idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            if self.active_tab_idx >= self.tabs.len() {
+                self.active_tab_idx = self.tabs.len() - 1;
+            }
+            cx.notify();
+        }
+    }
+
+    fn switch_to_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.tabs.len() {
+            self.active_tab_idx = idx;
+            cx.notify();
+        }
+    }
+
+    fn execute_selected_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_modal, Some(ActiveModal::CommandPalette)) {
+            return;
+        }
+        let q = self.modal_state.cmd_input.read(cx).value().to_string();
+        let entries = command_palette_entries(&q, &self.crds);
+        if entries.is_empty() {
+            return;
+        }
+        let idx = self.modal_state.cmd_selected_idx.min(entries.len() - 1);
+        let action = entries.into_iter().nth(idx).map(|(_, _, _, a)| a);
+        if let Some(act) = action {
+            self.handle_modal_action(act, window, cx);
+        }
+    }
+
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        if self.terminal_dock.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if self.sidebar.crd_filter_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+            if let Some(l) = &tab.list {
+                if l.read(cx).is_input_focused(window, cx) {
+                    return true;
+                }
+            }
+            if let Some(h) = &tab.health {
+                if h.read(cx).is_input_focused(window, cx) {
+                    return true;
+                }
+            }
+            if let Some(r) = &tab.resources {
+                if r.read(cx).is_input_focused(window, cx) {
+                    return true;
+                }
+            }
+            if let Some(d) = &tab.detail {
+                if d.read(cx).is_input_focused(window, cx) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn handle_global_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = event.keystroke.key.as_str();
+        if let Some(ref modal) = self.active_modal {
+            if k == "escape" {
+                self.active_modal = None;
+                cx.notify();
+                return;
+            }
+            if matches!(modal, ActiveModal::CommandPalette) {
+                let q = self.modal_state.cmd_input.read(cx).value().to_string();
+                let len = command_palette_entries(&q, &self.crds).len();
+                if len > 0 {
+                    match k {
+                        "down" => {
+                            self.modal_state.cmd_selected_idx = (self.modal_state.cmd_selected_idx + 1) % len;
+                            cx.notify();
+                        }
+                        "up" => {
+                            self.modal_state.cmd_selected_idx = (self.modal_state.cmd_selected_idx + len - 1) % len;
+                            cx.notify();
+                        }
+                        "enter" => {
+                            self.execute_selected_command_palette(window, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+        if self.route != Route::Explorer
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || self.is_text_input_focused(window, cx)
+        {
+            return;
+        }
+        if let Some(t) = self.pending_g_chord {
+            self.pending_g_chord = None;
+            if t.elapsed() < Duration::from_secs(2) {
+                let target = match k {
+                    "o" => Some("health"),
+                    "r" => Some("resources"),
+                    "n" => Some("v1/Node"),
+                    "d" => Some("apps/v1/Deployment"),
+                    "p" => Some("v1/Pod"),
+                    "s" => Some("v1/Service"),
+                    "h" => Some("helm/v1/Release"),
+                    "c" => Some("v1/ConfigMap"),
+                    "t" => Some("v1/Secret"),
+                    "v" => Some("v1/PersistentVolumeClaim"),
+                    _ => None,
+                };
+                if let Some(path) = target {
+                    self.open_nav_path(path, false, cx);
+                }
+                return;
+            }
+        }
+        if k == "g" {
+            self.pending_g_chord = Some(Instant::now());
+        }
+    }
+
+    fn handle_home_action(&mut self, action: HomeAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            HomeAction::OpenContexts(ctxs) => self.open_contexts(ctxs, cx),
+            HomeAction::OpenTerminal(ctxs) => {
+                let ctx = ctxs.into_iter().next();
+                let _ = self.terminal_dock.update(cx, |d, cx| d.open_target(TerminalTarget::LocalShell { context: ctx }, window, cx));
+            }
+            HomeAction::RefreshContexts => {
+                self.contexts = load_contexts(self.prefs.kubeconfigs.as_deref());
+                self.pool.update_contexts(&self.contexts);
+                self.toast(ToastKind::Info, format!("Loaded {} contexts", self.contexts.len()), None, cx);
+            }
+            HomeAction::SetViewMode(vm) => {
+                self.prefs.view_mode = vm;
+                self.prefs.save();
+                cx.notify();
+            }
+            HomeAction::SetGridColumns(n) => {
+                self.prefs.grid_columns = n.clamp(2, 4);
+                self.prefs.save();
+                cx.notify();
+            }
+            HomeAction::CycleTheme => {
+                self.prefs.theme = self.prefs.theme.cycle();
+                self.prefs.save();
+                self.refresh_theme(window, cx);
+            }
+            HomeAction::OpenSettings => {
+                self.active_modal = Some(ActiveModal::Settings);
+                cx.notify();
+            }
+            HomeAction::OpenShortcuts => {
+                self.active_modal = Some(ActiveModal::Shortcuts);
+                cx.notify();
+            }
+            HomeAction::NewWorkspace(ctxs) => {
+                self.modal_state.ws_name_input.update(cx, |i, cx| {
+                    i.set_value("", cx);
+                    i.focus(window, cx);
+                });
+                self.active_modal = Some(ActiveModal::WorkspaceEditor { existing: None, contexts: ctxs });
+                cx.notify();
+            }
+            HomeAction::EditWorkspace(ws) => {
+                self.modal_state.ws_name_input.update(cx, |i, cx| {
+                    i.set_value(ws.name.clone(), cx);
+                    i.focus(window, cx);
+                });
+                let ctxs = ws.contexts.clone();
+                self.active_modal = Some(ActiveModal::WorkspaceEditor { existing: Some(ws), contexts: ctxs });
+                cx.notify();
+            }
+            HomeAction::DeleteWorkspace(id) => {
+                self.prefs.workspaces.retain(|w| w.id != id);
+                self.prefs.save();
+                self.toast(ToastKind::Success, "Workspace deleted", None, cx);
+            }
+            HomeAction::ToggleLock(ctx) => {
+                let locked = self.prefs.toggle_context_locked(&ctx);
+                self.toast(
+                    ToastKind::Info,
+                    if locked { format!("Locked {ctx}") } else { format!("Unlocked {ctx}") },
+                    None,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn handle_sidebar_action(&mut self, action: SidebarAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            SidebarAction::GoHome => {
+                self.sidebar.context_dropdown_open = false;
+                self.route = Route::Home;
+                cx.notify();
+            }
+            SidebarAction::GoBack => self.go_back(cx),
+            SidebarAction::GoForward => self.go_forward(cx),
+            SidebarAction::NavigateNav(path) => {
+                self.open_nav_path(&path, false, cx);
+            }
+            SidebarAction::OpenNavInNewTab(path) => {
+                self.open_nav_path(&path, true, cx);
+            }
+            SidebarAction::ToggleGroup(grp) => {
+                if !self.sidebar.expanded_groups.remove(&grp) {
+                    self.sidebar.expanded_groups.insert(grp);
+                }
+                cx.notify();
+            }
+            SidebarAction::RefreshCrds => {
+                self.load_metadata_for_active_contexts(cx);
+                self.toast(ToastKind::Info, "Refreshing CRDs…", None, cx);
+            }
+            SidebarAction::OpenCommandPalette => {
+                self.modal_state.cmd_selected_idx = 0;
+                self.modal_state.cmd_input.update(cx, |i, cx| {
+                    i.clear(cx);
+                    i.focus(window, cx);
+                });
+                self.active_modal = Some(ActiveModal::CommandPalette);
+                cx.notify();
+            }
+            SidebarAction::OpenCreateResource => {
+                let target = self.active_contexts.first().cloned().unwrap_or_default();
+                self.modal_state.create_editor.update(cx, |ed, cx| ed.set_value(YAML_TEMPLATES[0].1, cx));
+                self.active_modal = Some(ActiveModal::CreateResource {
+                    target_context: target,
+                    selected_template: YAML_TEMPLATES[0].0,
+                });
+                cx.notify();
+            }
+            SidebarAction::ToggleContextDropdown => {
+                self.sidebar.context_dropdown_open = !self.sidebar.context_dropdown_open;
+                cx.notify();
+            }
+            SidebarAction::ToggleContext(cn) => {
+                if let Some(pos) = self.active_contexts.iter().position(|c| c == &cn) {
+                    if self.active_contexts.len() > 1 {
+                        self.active_contexts.remove(pos);
+                    }
+                } else {
+                    self.active_contexts.push(cn);
+                }
+                self.prefs.last_contexts = self.active_contexts.clone();
+                self.prefs.save();
+                self.sync_all_tabs_contexts(cx);
+                self.load_metadata_for_active_contexts(cx);
+                cx.notify();
+            }
+            SidebarAction::OnlyContext(cn) => {
+                self.sidebar.context_dropdown_open = false;
+                self.active_contexts = vec![cn];
+                self.prefs.last_contexts = self.active_contexts.clone();
+                self.prefs.save();
+                self.sync_all_tabs_contexts(cx);
+                self.load_metadata_for_active_contexts(cx);
+                cx.notify();
+            }
+            SidebarAction::SaveAsWorkspace => {
+                self.sidebar.context_dropdown_open = false;
+                self.modal_state.ws_name_input.update(cx, |i, cx| {
+                    i.set_value("", cx);
+                    i.focus(window, cx);
+                });
+                self.active_modal = Some(ActiveModal::WorkspaceEditor {
+                    existing: None,
+                    contexts: self.active_contexts.clone(),
+                });
+                cx.notify();
+            }
+            SidebarAction::SelectTab(i) => self.switch_to_tab(i, cx),
+            SidebarAction::CloseTab(i) => self.close_tab(i, cx),
+            SidebarAction::DuplicateTab => self.duplicate_active_tab(cx),
+        }
+    }
+
+    fn handle_modal_action(&mut self, action: ModalAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            ModalAction::Close => {
+                self.active_modal = None;
+                cx.notify();
+            }
+            ModalAction::NavigatePath(p) => {
+                self.active_modal = None;
+                self.open_nav_path(&p, false, cx);
+            }
+            ModalAction::GoHome => {
+                self.active_modal = None;
+                self.route = Route::Home;
+                cx.notify();
+            }
+            ModalAction::CycleTheme => {
+                self.prefs.theme = self.prefs.theme.cycle();
+                self.prefs.save();
+                self.refresh_theme(window, cx);
+            }
+            ModalAction::OpenTerminal => {
+                self.active_modal = None;
+                let ctx = self.active_contexts.first().cloned();
+                self.terminal_dock.update(cx, |d, cx| d.toggle(ctx, window, cx));
+                cx.notify();
+            }
+            ModalAction::OpenCreateResource => {
+                let target = self.active_contexts.first().cloned().unwrap_or_default();
+                self.modal_state.create_editor.update(cx, |ed, cx| ed.set_value(YAML_TEMPLATES[0].1, cx));
+                self.active_modal = Some(ActiveModal::CreateResource {
+                    target_context: target,
+                    selected_template: YAML_TEMPLATES[0].0,
+                });
+                cx.notify();
+            }
+            ModalAction::OpenPortForwards => {
+                self.active_modal = Some(ActiveModal::PortForwards {
+                    prefill_ctx: String::new(),
+                    prefill_ns: String::new(),
+                    prefill_kind: String::new(),
+                    prefill_name: String::new(),
+                    prefill_port: String::new(),
+                });
+                cx.notify();
+            }
+            ModalAction::OpenSettings => {
+                self.active_modal = Some(ActiveModal::Settings);
+                cx.notify();
+            }
+            ModalAction::ApplyCreateYaml { context, yaml } => {
+                let pool = self.pool.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                runtime::spawn(async move {
+                    let _ = tx.send(apply_yaml(&pool, &context, &yaml).await).await;
+                });
+                self.active_modal = None;
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.recv().await {
+                        let _ = this.update(cx, |this, cx| match res {
+                            Ok(applied) => this.toast(ToastKind::Success, "Applied YAML", Some(applied.join(", ")), cx),
+                            Err(e) => this.toast(ToastKind::Error, "Apply failed", Some(e.to_string()), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            ModalAction::StartPortForward { context, namespace, kind, name, local_port, target_port } => {
+                let mgr = self.port_forwards.clone();
+                let pool = self.pool.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                runtime::spawn(async move {
+                    let _ = tx.send(mgr.start(&pool, context, namespace, kind, name, local_port, target_port).await).await;
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.recv().await {
+                        let _ = this.update(cx, |this, cx| match res {
+                            Ok(entry) => {
+                                this.toast(ToastKind::Success, format!("Forwarding localhost:{} → :{}", entry.local_port, entry.target_port), None, cx);
+                                cx.notify();
+                            }
+                            Err(e) => this.toast(ToastKind::Error, "Port forward failed", Some(e.to_string()), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            ModalAction::StopPortForward(id) => {
+                self.port_forwards.stop(&id);
+                self.toast(ToastKind::Info, "Port forward stopped", None, cx);
+                cx.notify();
+            }
+            ModalAction::ConfirmScale { context, namespace, spec, name, replicas } => {
+                let pool = self.pool.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                let nm = name.clone();
+                runtime::spawn(async move {
+                    let _ = tx.send(scale_resource(&pool, &context, &spec, &namespace, &name, replicas).await).await;
+                });
+                self.active_modal = None;
+                cx.spawn(async move |this, cx| {
+                    if let Ok(res) = rx.recv().await {
+                        let _ = this.update(cx, |this, cx| match res {
+                            Ok(_) => this.toast(ToastKind::Success, format!("Scaled {nm} to {replicas}"), None, cx),
+                            Err(e) => this.toast(ToastKind::Error, "Scale failed", Some(e.to_string()), cx),
+                        });
+                    }
+                })
+                .detach();
+            }
+            ModalAction::ConfirmDelete(targets) => {
+                let pool = self.pool.clone();
+                let (tx, rx) = async_channel::bounded(1);
+                let deleted_targets = targets.clone();
+                runtime::spawn(async move {
+                    let mut ok_names = Vec::new();
+                    let mut errs = Vec::new();
+                    for t in targets {
+                        match delete_resource(&pool, &t.context, &t.spec, t.namespace.as_deref(), &t.name).await {
+                            Ok(_) => ok_names.push(t.name),
+                            Err(e) => errs.push(format!("{}: {e}", t.name)),
+                        }
+                    }
+                    let _ = tx.send((ok_names, errs)).await;
+                });
+                self.active_modal = None;
+                cx.spawn(async move |this, cx| {
+                    if let Ok((ok_names, errs)) = rx.recv().await {
+                        let _ = this.update(cx, |this, cx| {
+                            if !ok_names.is_empty() {
+                                let title = if ok_names.len() == 1 {
+                                    format!("Deleted {}", ok_names[0])
+                                } else {
+                                    format!("Deleted {} resources", ok_names.len())
+                                };
+                                this.toast(ToastKind::Success, title, None, cx);
+                                // Navigate back if the active tab is showing one of the deleted resources
+                                let should_go_back = this
+                                    .tabs
+                                    .get(this.active_tab_idx)
+                                    .map(|tab| match tab.current_content() {
+                                        TabContent::Detail { context, namespace, name, spec, .. } => {
+                                            deleted_targets.iter().any(|t| {
+                                                &t.context == context
+                                                    && &t.namespace == namespace
+                                                    && &t.name == name
+                                                    && t.spec.kind == spec.kind
+                                            })
+                                        }
+                                        _ => false,
+                                    })
+                                    .unwrap_or(false);
+                                if should_go_back {
+                                    this.go_back(cx);
+                                }
+                            }
+                            if !errs.is_empty() {
+                                this.toast(ToastKind::Error, "Delete failed", Some(errs.join("; ")), cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            ModalAction::UnlockContexts(ctxs) => {
+                for ctx in &ctxs {
+                    if self.prefs.is_context_locked(ctx) {
+                        self.prefs.toggle_context_locked(ctx);
+                    }
+                }
+                self.toast(ToastKind::Info, format!("Unlocked {}", ctxs.join(", ")), None, cx);
+                cx.notify();
+            }
+            ModalAction::SaveWorkspace { id, name, contexts } => {
+                if let Some(eid) = id {
+                    if let Some(ws) = self.prefs.workspaces.iter_mut().find(|w| w.id == eid) {
+                        ws.name = name;
+                        ws.contexts = contexts;
+                    }
+                } else {
+                    self.prefs.workspaces.push(Workspace {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name,
+                        contexts,
+                        namespaces: Vec::new(),
+                    });
+                }
+                self.prefs.save();
+                self.active_modal = None;
+                self.toast(ToastKind::Success, "Workspace saved", None, cx);
+            }
+            ModalAction::SetTheme(mode) => {
+                self.prefs.theme = mode;
+                self.prefs.save();
+                self.refresh_theme(window, cx);
+            }
+            ModalAction::SetInitialView(iv) => {
+                self.prefs.initial_view = iv;
+                self.prefs.save();
+                cx.notify();
+            }
+            ModalAction::SetStartupBehaviour(sb) => {
+                self.prefs.startup_behaviour = sb;
+                self.prefs.save();
+                cx.notify();
+            }
+            ModalAction::SetLogFontSize(sz) => {
+                self.prefs.log_viewer.font_size = sz;
+                self.prefs.save();
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_active_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(tab) = self.tabs.get(self.active_tab_idx) else {
+            return div().size_full().into_any_element();
+        };
+        let theme = self.theme;
+        let multi = self.active_contexts.len() > 1;
+        let app_weak = cx.entity().downgrade();
+
+        if let Some(h) = &tab.health {
+            let weak = app_weak.clone();
+            return h.update(cx, |view, cx| {
+                view.render_view(
+                    &theme,
+                    window,
+                    move |action, window, cx| {
+                        let weak = weak.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |app, cx| match action {
+                                HealthAction::OpenList(path) => app.open_nav_path(&path, false, cx),
+                                HealthAction::OpenDetail { context, namespace, name, path, subtab } => {
+                                    if let Some(sp) = find_spec_by_path(&path, &app.crds) {
+                                        app.open_detail(context, namespace, name, sp, subtab, false, cx);
+                                    }
+                                }
+                                HealthAction::NamespacesChanged(nss) => {
+                                    app.set_active_tab_namespaces(nss, cx);
+                                }
+                            });
+                        });
+                    },
+                    cx,
+                )
+                .into_any_element()
+            });
+        }
+
+        if let Some(r) = &tab.resources {
+            let weak = app_weak.clone();
+            return r.update(cx, |view, cx| {
+                view.render_view(
+                    &theme,
+                    window,
+                    move |nss, window, cx| {
+                        let weak = weak.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |app, cx| {
+                                app.set_active_tab_namespaces(nss, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
+                .into_any_element()
+            });
+        }
+
+        if let Some(l) = &tab.list {
+            let weak = app_weak.clone();
+            let sb_w = self.sidebar.width_px;
+            let top_off = if self.tabs.len() > 1 { 35.0 } else { 0.0 };
+            let active_pf_count = self.port_forwards.active_count();
+            return l.update(cx, |view, cx| {
+                view.render_view(
+                    multi,
+                    sb_w,
+                    top_off,
+                    active_pf_count,
+                    &theme,
+                    window,
+                    move |action, window, cx| {
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |app, cx| match action {
+                                ListAction::OpenDetail { context, namespace, name, spec, subtab, new_tab } => {
+                                    app.open_detail(context, namespace, name, spec, subtab, new_tab, cx);
+                                }
+                                ListAction::CreateResource(spec) => {
+                                    let target = app.active_contexts.first().cloned().unwrap_or_default();
+                                    let &(tmpl_name, tmpl_body) = YAML_TEMPLATES
+                                        .iter()
+                                        .find(|(k, _)| *k == spec.kind.as_str())
+                                        .unwrap_or(&YAML_TEMPLATES[0]);
+                                    app.modal_state.create_editor.update(cx, |ed, cx| ed.set_value(tmpl_body, cx));
+                                    app.active_modal = Some(ActiveModal::CreateResource {
+                                        target_context: target,
+                                        selected_template: tmpl_name,
+                                    });
+                                    cx.notify();
+                                }
+                                ListAction::Delete(targets) => {
+                                    app.active_modal = Some(ActiveModal::DeleteConfirm { targets });
+                                    cx.notify();
+                                }
+                                ListAction::Scale { context, namespace, spec, name, replicas } => {
+                                    app.modal_state.scale_value = replicas;
+                                    app.active_modal = Some(ActiveModal::Scale { context, namespace, spec, name, replicas });
+                                    cx.notify();
+                                }
+                                ListAction::Restart { context, namespace, spec, name } => {
+                                    let pool = app.pool.clone();
+                                    let (tx, rx) = async_channel::bounded(1);
+                                    let nm = name.clone();
+                                    runtime::spawn(async move {
+                                        let _ = tx.send(restart_rollout(&pool, &context, &spec, &namespace, &name).await).await;
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(res) = rx.recv().await {
+                                            let _ = this.update(cx, |this, cx| match res {
+                                                Ok(_) => this.toast(ToastKind::Success, format!("Restarted {nm}"), None, cx),
+                                                Err(e) => this.toast(ToastKind::Error, "Restart failed", Some(e.to_string()), cx),
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
+                                ListAction::OpenShell { context, namespace, pod } => {
+                                    let _ = app.terminal_dock.update(cx, |dock, cx| {
+                                        dock.open_target(TerminalTarget::PodExec { context, namespace, pod, container: None }, window, cx)
+                                    });
+                                }
+                                ListAction::OpenPortForward { context, namespace, kind, name } => {
+                                    app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value("80", cx));
+                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.set_value("0", cx));
+                                    app.active_modal = Some(ActiveModal::PortForwards {
+                                        prefill_ctx: context,
+                                        prefill_ns: namespace,
+                                        prefill_kind: kind,
+                                        prefill_name: name,
+                                        prefill_port: "80".to_string(),
+                                    });
+                                    cx.notify();
+                                }
+                                ListAction::OpenPortForwardsModal => {
+                                    app.active_modal = Some(ActiveModal::PortForwards {
+                                        prefill_ctx: String::new(),
+                                        prefill_ns: String::new(),
+                                        prefill_kind: String::new(),
+                                        prefill_name: String::new(),
+                                        prefill_port: String::new(),
+                                    });
+                                    cx.notify();
+                                }
+                                ListAction::OpenSettings => {
+                                    app.active_modal = Some(ActiveModal::Settings);
+                                    cx.notify();
+                                }
+                                ListAction::CycleTheme => {
+                                    app.prefs.theme = app.prefs.theme.cycle();
+                                    app.prefs.save();
+                                    app.refresh_theme(window, cx);
+                                }
+                                ListAction::NamespacesChanged(nss) => {
+                                    app.set_active_tab_namespaces(nss, cx);
+                                }
+                            });
+                        });
+                    },
+                    cx,
+                )
+                .into_any_element()
+            });
+        }
+
+        if let Some(d) = &tab.detail {
+            let weak = app_weak.clone();
+            let log_font_size = self.prefs.log_viewer.font_size;
+            return d.update(cx, |view, cx| {
+                view.render_view(
+                    log_font_size,
+                    &theme,
+                    move |action, window, cx| {
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |app, cx| match action {
+                                DetailAction::OpenRelated { context, namespace, name, spec } => {
+                                    app.open_detail(context, namespace, name, spec, DetailSubTab::Overview, false, cx);
+                                }
+                                DetailAction::OpenShell { context, namespace, pod, container } => {
+                                    let _ = app.terminal_dock.update(cx, |dock, cx| {
+                                        dock.open_target(TerminalTarget::PodExec { context, namespace, pod, container }, window, cx)
+                                    });
+                                }
+                                DetailAction::OpenNodeShell { context, node } => {
+                                    let _ = app.terminal_dock.update(cx, |dock, cx| {
+                                        dock.open_target(TerminalTarget::NodeShell { context, node }, window, cx)
+                                    });
+                                }
+                                DetailAction::OpenPortForward { context, namespace, kind, name, port } => {
+                                    app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value(port.to_string(), cx));
+                                    app.modal_state.pf_local_input.update(cx, |i, cx| i.set_value("0", cx));
+                                    app.active_modal = Some(ActiveModal::PortForwards {
+                                        prefill_ctx: context,
+                                        prefill_ns: namespace,
+                                        prefill_kind: kind,
+                                        prefill_name: name,
+                                        prefill_port: port.to_string(),
+                                    });
+                                    cx.notify();
+                                }
+                                DetailAction::Scale { context, namespace, spec, name, replicas } => {
+                                    app.modal_state.scale_value = replicas;
+                                    app.active_modal = Some(ActiveModal::Scale { context, namespace, spec, name, replicas });
+                                    cx.notify();
+                                }
+                                DetailAction::Restart { context, namespace, spec, name } => {
+                                    let pool = app.pool.clone();
+                                    let nm = name.clone();
+                                    let (tx, rx) = async_channel::bounded(1);
+                                    runtime::spawn(async move {
+                                        let _ = tx.send(restart_rollout(&pool, &context, &spec, &namespace, &name).await).await;
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(res) = rx.recv().await {
+                                            let _ = this.update(cx, |this, cx| match res {
+                                                Ok(_) => this.toast(ToastKind::Success, format!("Restarted {nm}"), None, cx),
+                                                Err(e) => this.toast(ToastKind::Error, "Restart failed", Some(e.to_string()), cx),
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
+                                DetailAction::ToggleCordon { context, name, unschedulable } => {
+                                    let pool = app.pool.clone();
+                                    let nm = name.clone();
+                                    let (tx, rx) = async_channel::bounded(1);
+                                    runtime::spawn(async move {
+                                        let _ = tx.send(set_node_unschedulable(&pool, &context, &name, unschedulable).await).await;
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(res) = rx.recv().await {
+                                            let _ = this.update(cx, |this, cx| match res {
+                                                Ok(_) => this.toast(ToastKind::Success, if unschedulable { format!("Cordoned {nm}") } else { format!("Uncordoned {nm}") }, None, cx),
+                                                Err(e) => this.toast(ToastKind::Error, "Cordon failed", Some(e.to_string()), cx),
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
+                                DetailAction::TriggerCronJob { context, namespace, name } => {
+                                    let pool = app.pool.clone();
+                                    let (tx, rx) = async_channel::bounded(1);
+                                    runtime::spawn(async move {
+                                        let _ = tx.send(trigger_cronjob(&pool, &context, &namespace, &name).await).await;
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        if let Ok(res) = rx.recv().await {
+                                            let _ = this.update(cx, |this, cx| match res {
+                                                Ok(job) => this.toast(ToastKind::Success, format!("Triggered Job {job}"), None, cx),
+                                                Err(e) => this.toast(ToastKind::Error, "Trigger failed", Some(e.to_string()), cx),
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
+                                DetailAction::Delete { context, namespace, spec, name } => {
+                                    app.active_modal = Some(ActiveModal::DeleteConfirm {
+                                        targets: vec![DeleteTarget { context, namespace, spec, name }],
+                                    });
+                                    cx.notify();
+                                }
+                                DetailAction::Toast { title, message, is_error } => {
+                                    app.toast(if is_error { ToastKind::Error } else { ToastKind::Success }, title, message, cx);
+                                }
+                            });
+                        });
+                    },
+                    cx,
+                )
+                .into_any_element()
+            });
+        }
+
+        div().size_full().into_any_element()
+    }
+}
+
+impl Render for SkiffApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let active_pf_count = self.port_forwards.active_count();
+        let connected_clusters = self.active_contexts.len();
+        self.terminal_dock.update(cx, |d, _| {
+            d.active_port_forwards = active_pf_count;
+            d.connected_clusters = connected_clusters;
+        });
+
+        let main_area = match self.route {
+            Route::Home => {
+                let contexts = self.contexts.clone();
+                let prefs = self.prefs.clone();
+                let weak = cx.entity().downgrade();
+                self.home_view.update(cx, |hv, cx| {
+                    hv.render_home(
+                        &contexts,
+                        &prefs,
+                        &theme,
+                        window,
+                        move |action, window, cx| {
+                            let weak = weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |app, cx| app.handle_home_action(action, window, cx));
+                            });
+                        },
+                        cx,
+                    )
+                    .into_any_element()
+                })
+            }
+            Route::Explorer => {
+                let viewport = self.render_active_viewport(window, cx);
+                let all_names: Vec<String> = self.contexts.iter().map(|c| c.name.clone()).collect();
+                let tab_contents: Vec<TabContent> = self.tabs.iter().map(|t| t.current_content().clone()).collect();
+                let can_back = self.tabs.get(self.active_tab_idx).map(|t| t.history_idx > 0).unwrap_or(false);
+                let can_fwd = self.tabs.get(self.active_tab_idx).map(|t| t.history_idx + 1 < t.history.len()).unwrap_or(false);
+                let weak = cx.entity().downgrade();
+                render_explorer_shell(
+                    &self.sidebar,
+                    &self.active_contexts,
+                    &all_names,
+                    &self.crds,
+                    &self.prefs,
+                    &tab_contents,
+                    self.active_tab_idx,
+                    can_back,
+                    can_fwd,
+                    &theme,
+                    viewport,
+                    move |action, window, cx| {
+                        let weak = weak.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |app, cx| app.handle_sidebar_action(action, window, cx));
+                        });
+                    },
+                    cx,
+                )
+                .into_any_element()
+            }
+        };
+
+        let modal_el = self.active_modal.clone().map(|modal| {
+            let pfs = self.port_forwards.list();
+            let weak = cx.entity().downgrade();
+            render_modal_overlay(
+                &modal,
+                &self.modal_state,
+                &self.prefs,
+                &self.crds,
+                &pfs,
+                &self.active_contexts,
+                &theme,
+                move |action, window, cx| {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |app, cx| app.handle_modal_action(action, window, cx));
+                    });
+                },
+                cx,
+            )
+            .into_any_element()
+        });
+
+        let toasts_el = (!self.toasts.is_empty()).then(|| {
+            let mut col = div()
+                .absolute()
+                .bottom(px(42.0))
+                .right(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .w(px(300.0));
+            for t in &self.toasts {
+                let (border, icon, color) = match t.kind {
+                    ToastKind::Success => (theme.success_border_subtle, "icons/check.svg", theme.success_icon),
+                    ToastKind::Error => (theme.danger_border_subtle, "icons/x.svg", theme.danger_icon),
+                    ToastKind::Info => (theme.brand_800, "icons/activity.svg", theme.brand_400),
+                };
+                col = col.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(theme.bg_card)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_md()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(icon_svg(icon, 14.0, color))
+                        .child(
+                            div().flex().flex_col().gap(px(2.0)).min_w_0()
+                                .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_strong).child(t.title.clone()))
+                                .when_some(t.message.clone(), |el, m| {
+                                    el.child(div().text_size(px(11.0)).text_color(theme.text_subtle).child(m))
+                                }),
+                        ),
+                );
+            }
+            col
+        });
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.bg_default)
+            .text_color(theme.text_default)
+            .key_context("SkiffApp")
+            .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                if this.sidebar.dragging_resize {
+                    let dx = f32::from(ev.position.x) - this.sidebar.drag_start_x;
+                    this.sidebar.width_px = (this.sidebar.drag_start_w + dx).clamp(176.0, 380.0);
+                    cx.notify();
+                }
+                if this.terminal_dock.read(cx).is_dragging_resize() {
+                    let y = f32::from(ev.position.y);
+                    this.terminal_dock.update(cx, |d, cx| d.handle_window_resize_move(y, window, cx));
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.sidebar.dragging_resize = false;
+                this.terminal_dock.update(cx, |d, _| d.end_resize());
+            }))
+            .on_key_down(cx.listener(Self::handle_global_key))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                if this.route == Route::Explorer {
+                    this.handle_sidebar_action(SidebarAction::OpenCommandPalette, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenCreateResource, window, cx| {
+                if this.route == Route::Explorer {
+                    this.handle_sidebar_action(SidebarAction::OpenCreateResource, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DuplicateTab, _, cx| {
+                if this.route == Route::Explorer {
+                    this.duplicate_active_tab(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+                if this.route == Route::Explorer {
+                    this.close_tab(this.active_tab_idx, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                if this.route == Route::Explorer && this.tabs.len() > 1 {
+                    let next = (this.active_tab_idx + 1) % this.tabs.len();
+                    this.switch_to_tab(next, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                if this.route == Route::Explorer && this.tabs.len() > 1 {
+                    let prev = (this.active_tab_idx + this.tabs.len() - 1) % this.tabs.len();
+                    this.switch_to_tab(prev, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabBack, _, cx| {
+                if this.route == Route::Explorer {
+                    this.go_back(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabForward, _, cx| {
+                if this.route == Route::Explorer {
+                    this.go_forward(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoHomeAction, _, cx| {
+                if this.route == Route::Explorer {
+                    this.route = Route::Home;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.route == Route::Home {
+                    this.home_view.update(cx, |h, cx| h.focus_search(window, cx));
+                } else if let Some(tab) = this.tabs.get(this.active_tab_idx) {
+                    if let Some(l) = &tab.list {
+                        l.update(cx, |v, cx| v.focus_filter(window, cx));
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RefreshActive, _, cx| {
+                if this.route == Route::Home {
+                    this.contexts = load_contexts(this.prefs.kubeconfigs.as_deref());
+                    this.pool.update_contexts(&this.contexts);
+                    this.toast(ToastKind::Info, format!("Loaded {} contexts", this.contexts.len()), None, cx);
+                } else if let Some(tab) = this.tabs.get(this.active_tab_idx) {
+                    if let Some(h) = &tab.health {
+                        h.update(cx, |v, cx| v.refresh(cx));
+                    } else if let Some(r) = &tab.resources {
+                        r.update(cx, |v, cx| v.refresh(cx));
+                    } else if let Some(l) = &tab.list {
+                        l.update(cx, |v, cx| v.restart_watch(cx));
+                    } else if let Some(d) = &tab.detail {
+                        d.update(cx, |v, cx| v.refresh(cx));
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                let ctx = this.active_contexts.first().cloned();
+                this.terminal_dock.update(cx, |d, cx| d.toggle(ctx, window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.active_modal = Some(ActiveModal::Settings);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
+                this.active_modal = Some(ActiveModal::Shortcuts);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SwitchTab1, _, cx| this.switch_to_tab(0, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab2, _, cx| this.switch_to_tab(1, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab3, _, cx| this.switch_to_tab(2, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab4, _, cx| this.switch_to_tab(3, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab5, _, cx| this.switch_to_tab(4, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab6, _, cx| this.switch_to_tab(5, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab7, _, cx| this.switch_to_tab(6, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab8, _, cx| this.switch_to_tab(7, cx)))
+            .on_action(cx.listener(|this, _: &SwitchTab9, _, cx| this.switch_to_tab(8, cx)))
+            .on_action(|_: &QuitApp, _, cx| {
+                cx.quit();
+            })
+            .child(div().flex_1().min_h_0().w_full().child(main_area))
+            .when(self.route == Route::Explorer || self.terminal_dock.read(cx).is_expanded(), |el| {
+                el.child(self.terminal_dock.clone())
+            })
+            .when_some(modal_el, |el, m| el.child(m))
+            .when_some(toasts_el, |el, t| el.child(t))
+    }
+}
+
+pub fn run_app() {
+    application().with_assets(Assets).run(|cx: &mut App| {
+        register_input_keybindings(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-k", OpenCommandPalette, None),
+            KeyBinding::new("cmd-shift-c", OpenCreateResource, None),
+            KeyBinding::new("cmd-t", DuplicateTab, None),
+            KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("cmd-[", TabBack, None),
+            KeyBinding::new("cmd-left", TabBack, None),
+            KeyBinding::new("cmd-]", TabForward, None),
+            KeyBinding::new("cmd-right", TabForward, None),
+            KeyBinding::new("cmd-o", GoHomeAction, None),
+            KeyBinding::new("cmd-f", FocusSearch, None),
+            KeyBinding::new("cmd-r", RefreshActive, None),
+            KeyBinding::new("cmd-`", ToggleTerminal, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-/", OpenShortcuts, None),
+            KeyBinding::new("cmd-1", SwitchTab1, None),
+            KeyBinding::new("cmd-2", SwitchTab2, None),
+            KeyBinding::new("cmd-3", SwitchTab3, None),
+            KeyBinding::new("cmd-4", SwitchTab4, None),
+            KeyBinding::new("cmd-5", SwitchTab5, None),
+            KeyBinding::new("cmd-6", SwitchTab6, None),
+            KeyBinding::new("cmd-7", SwitchTab7, None),
+            KeyBinding::new("cmd-8", SwitchTab8, None),
+            KeyBinding::new("cmd-9", SwitchTab9, None),
+            KeyBinding::new("cmd-q", QuitApp, None),
+        ]);
+
+        cx.set_menus(vec![
+            Menu {
+                name: "Skiff".into(),
+                items: vec![
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::action("Keyboard Shortcuts", OpenShortcuts),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Skiff", QuitApp),
+                ],
+                disabled: false,
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Context Selector", GoHomeAction),
+                    MenuItem::action("Command Palette…", OpenCommandPalette),
+                    MenuItem::action("Create Resource…", OpenCreateResource),
+                    MenuItem::separator(),
+                    MenuItem::action("Back", TabBack),
+                    MenuItem::action("Forward", TabForward),
+                    MenuItem::action("Duplicate Tab", DuplicateTab),
+                    MenuItem::action("Close Tab", CloseTab),
+                    MenuItem::separator(),
+                    MenuItem::action("Toggle Terminal", ToggleTerminal),
+                ],
+                disabled: false,
+            },
+        ]);
+
+        let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Skiff".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(14.0))),
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| SkiffApp::new(window, cx)),
+        )
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+}
