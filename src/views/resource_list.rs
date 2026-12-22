@@ -501,7 +501,7 @@ impl ResourceListView {
                                     name: item.name.clone(),
                                     spec: self.spec.clone(),
                                     subtab: DetailSubTab::Overview,
-                                    new_tab: event.keystroke.modifiers.platform,
+                                    new_tab: crate::theme::is_primary_modifier(&event.keystroke.modifiers),
                                 },
                                 window,
                                 cx,
@@ -848,7 +848,7 @@ impl ResourceListView {
                                             name: name_n.clone(),
                                             spec: spec_n.clone(),
                                             subtab: DetailSubTab::Overview,
-                                            new_tab: ev.modifiers().platform,
+                                            new_tab: crate::theme::is_primary_modifier(&ev.modifiers()),
                                         },
                                         window,
                                         cx,
@@ -865,7 +865,7 @@ impl ResourceListView {
                                             this.selected_uids.insert(u.clone());
                                         }
                                     }
-                                } else if ev.modifiers().platform {
+                                } else if crate::theme::is_primary_modifier(&ev.modifiers()) {
                                     if !this.selected_uids.remove(&uid_sel) {
                                         this.selected_uids.insert(uid_sel.clone());
                                     }
@@ -916,7 +916,7 @@ impl ResourceListView {
                                 cell = cell.text_right();
                             }
                             if col_def.mono {
-                                cell = cell.font_family("Menlo").text_size(px(11.0));
+                                cell = cell.font_family(crate::theme::MONO_FONT).text_size(px(11.0));
                             }
 
                             if *c_idx == 0 {
@@ -943,7 +943,7 @@ impl ResourceListView {
                                                         name: nn.clone(),
                                                         spec: spn.clone(),
                                                         subtab: DetailSubTab::Overview,
-                                                        new_tab: ev.modifiers().platform,
+                                                        new_tab: crate::theme::is_primary_modifier(&ev.modifiers()),
                                                     },
                                                     w,
                                                     cx,

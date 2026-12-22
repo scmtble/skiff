@@ -142,6 +142,7 @@ pub enum ActiveModal {
     },
     Settings,
     Shortcuts,
+    Update,
 }
 
 pub const YAML_TEMPLATES: &[(&str, &str)] = &[

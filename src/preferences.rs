@@ -67,7 +67,7 @@ fn default_log_font_size() -> f32 {
 }
 
 fn default_log_font_family() -> String {
-    "Menlo".to_string()
+    crate::theme::MONO_FONT.to_string()
 }
 
 impl Default for LogViewerPrefs {
@@ -139,10 +139,20 @@ pub struct Preferences {
     pub grid_columns: usize,
     #[serde(default)]
     pub saved_port_forwards: Vec<SavedPortForward>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub update_feed_url: Option<String>,
 }
 
 fn default_grid_columns() -> usize {
     3
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 impl Default for Preferences {
@@ -160,6 +170,9 @@ impl Default for Preferences {
             view_mode: ViewMode::Grid,
             grid_columns: 3,
             saved_port_forwards: Vec::new(),
+            auto_check_updates: true,
+            skipped_version: None,
+            update_feed_url: None,
         }
     }
 }

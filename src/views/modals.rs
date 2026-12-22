@@ -7,6 +7,7 @@ use crate::ui::components::{
     btn_danger, btn_ghost, btn_outline, btn_primary, chip, icon_svg, key_hint, status_dot,
 };
 use crate::ui::text_input::TextInput;
+use crate::updater::{CURRENT_VERSION, UpdateState};
 use crate::views::types::{ActiveModal, DeleteTarget, YAML_TEMPLATES, spec_icon};
 use gpui::{ClipboardItem, Context, Entity, div, prelude::*, px};
 
@@ -30,6 +31,12 @@ pub enum ModalAction {
     SetInitialView(InitialView),
     SetStartupBehaviour(StartupBehaviour),
     SetLogFontSize(f32),
+    SetAutoCheckUpdates(bool),
+    CheckForUpdates,
+    OpenUpdateModal,
+    StartUpdateInstall,
+    SkipUpdateVersion(String),
+    OpenReleasesPage,
 }
 
 pub struct ModalState {
@@ -71,6 +78,7 @@ pub fn render_modal_overlay(
     crds: &[CrdSpec],
     port_forwards: &[PortForwardEntry],
     active_contexts: &[String],
+    update_state: &UpdateState,
     theme: &ThemePalette,
     on_action: impl Fn(ModalAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     cx: &mut Context<crate::views::app::SkiffApp>,
@@ -80,7 +88,7 @@ pub fn render_modal_overlay(
         ActiveModal::CreateResource { .. } => 720.0,
         ActiveModal::PortForwards { .. } => 620.0,
         ActiveModal::CommandPalette => 560.0,
-        ActiveModal::Settings | ActiveModal::Shortcuts => 560.0,
+        ActiveModal::Settings | ActiveModal::Shortcuts | ActiveModal::Update => 560.0,
         _ => 440.0,
     };
 
@@ -101,8 +109,9 @@ pub fn render_modal_overlay(
         ActiveModal::WorkspaceEditor { existing, contexts } => {
             render_workspace_editor(state, existing.as_ref().map(|w| w.id.clone()), contexts, theme, on_action.clone(), cx).into_any_element()
         }
-        ActiveModal::Settings => render_settings(prefs, theme, on_action.clone(), cx).into_any_element(),
+        ActiveModal::Settings => render_settings(prefs, update_state, theme, on_action.clone(), cx).into_any_element(),
         ActiveModal::Shortcuts => render_shortcuts(theme, on_action.clone(), cx).into_any_element(),
+        ActiveModal::Update => render_update_modal(update_state, theme, on_action.clone(), cx).into_any_element(),
     };
 
     div()
@@ -154,6 +163,7 @@ pub fn command_palette_entries(query: &str, crds: &[CrdSpec]) -> Vec<(&'static s
     entries.push(("icons/terminal.svg", "Open Terminal".into(), "Action".into(), ModalAction::OpenTerminal));
     entries.push(("icons/plug.svg", "Port Forwards".into(), "Action".into(), ModalAction::OpenPortForwards));
     entries.push(("icons/settings.svg", "Settings".into(), "Action".into(), ModalAction::OpenSettings));
+    entries.push(("icons/download.svg", "Check for Updates".into(), "Action".into(), ModalAction::CheckForUpdates));
     entries.push(("icons/sun.svg", "Toggle Theme".into(), "Action".into(), ModalAction::CycleTheme));
     entries.push(("icons/arrow-left.svg", "Back to Context Selector".into(), "Action".into(), ModalAction::GoHome));
 
@@ -364,7 +374,7 @@ fn render_port_forwards(
                     .child(
                         div().flex().items_center().gap(px(8.0))
                             .child(status_dot(crate::k8s::resources::StatusSeverity::Healthy, 7.0, theme))
-                            .child(div().font_family("Menlo").text_size(px(12.0)).text_color(theme.text_strong).child(format!("localhost:{} → :{}", pf.local_port, pf.target_port)))
+                            .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_strong).child(format!("localhost:{} → :{}", pf.local_port, pf.target_port)))
                             .child(div().text_size(px(11.5)).text_color(theme.text_subtle).child(format!("{} / {}/{}", pf.context, pf.namespace, pf.name))),
                     )
                     .child(
@@ -610,6 +620,7 @@ fn render_workspace_editor(
 
 fn render_settings(
     prefs: &Preferences,
+    update_state: &UpdateState,
     theme: &ThemePalette,
     on_action: impl Fn(ModalAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     cx: &mut Context<crate::views::app::SkiffApp>,
@@ -625,6 +636,26 @@ fn render_settings(
     let oa_sb2 = on_action.clone();
     let oa_f1 = on_action.clone();
     let oa_f2 = on_action.clone();
+    let oa_ac1 = on_action.clone();
+    let oa_ac2 = on_action.clone();
+    let oa_chk = on_action.clone();
+    let oa_upd = on_action.clone();
+
+    let (upd_status_text, upd_status_color, has_update, is_busy) = match update_state {
+        UpdateState::Idle => (format!("v{CURRENT_VERSION}"), theme.text_subtle, false, false),
+        UpdateState::Checking => ("Checking…".to_string(), theme.text_subtle, false, true),
+        UpdateState::UpToDate => (format!("v{CURRENT_VERSION} (Up to date)"), theme.success_text, false, false),
+        UpdateState::Available(info) => (format!("v{} available", info.version), theme.brand_400, true, false),
+        UpdateState::Downloading { info, downloaded, total } => {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| format!(" ({:.0}%)", (*downloaded as f64 / t as f64) * 100.0))
+                .unwrap_or_default();
+            (format!("Downloading v{}{}", info.version, pct), theme.brand_400, true, true)
+        }
+        UpdateState::Installing(info) => (format!("Installing v{}…", info.version), theme.brand_400, true, true),
+        UpdateState::Error(msg) => (format!("Check failed: {msg}"), theme.danger_text, false, false),
+    };
 
     div()
         .flex()
@@ -667,6 +698,246 @@ fn render_settings(
                 }))),
             theme,
         ))
+        .child(setting_row(
+            "Auto Check Updates",
+            div().flex().gap(px(6.0))
+                .child(seg_btn("au-on", "On", prefs.auto_check_updates, theme).on_click(cx.listener(move |_, _, w, cx| oa_ac1(ModalAction::SetAutoCheckUpdates(true), w, cx))))
+                .child(seg_btn("au-off", "Off", !prefs.auto_check_updates, theme).on_click(cx.listener(move |_, _, w, cx| oa_ac2(ModalAction::SetAutoCheckUpdates(false), w, cx)))),
+            theme,
+        ))
+        .child(setting_row(
+            "Updates",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .max_w(px(210.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(12.0))
+                        .text_color(upd_status_color)
+                        .child(upd_status_text),
+                )
+                .when(has_update, |el| {
+                    el.child(btn_primary("st-open-upd", "View Update", theme).h(px(26.0)).on_click(cx.listener(move |_, _, w, cx| {
+                        oa_upd(ModalAction::OpenUpdateModal, w, cx);
+                    })))
+                })
+                .when(!has_update, |el| {
+                    el.child(
+                        btn_outline("st-check-upd", if is_busy { "Checking…" } else { "Check Now" }, theme)
+                            .h(px(26.0))
+                            .when(!is_busy, |b| {
+                                b.on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_chk(ModalAction::CheckForUpdates, w, cx);
+                                }))
+                            }),
+                    )
+                }),
+            theme,
+        ))
+}
+
+fn format_bytes_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn render_update_modal(
+    update_state: &UpdateState,
+    theme: &ThemePalette,
+    on_action: impl Fn(ModalAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
+    cx: &mut Context<crate::views::app::SkiffApp>,
+) -> impl IntoElement {
+    let oa_close = on_action.clone();
+    let oa_install = on_action.clone();
+    let oa_skip = on_action.clone();
+    let oa_open_gh = on_action.clone();
+    let oa_retry = on_action.clone();
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .p(px(18.0));
+
+    match update_state {
+        UpdateState::Available(info) => {
+            let ver = info.version.clone();
+            let subtitle = match &info.pub_date {
+                Some(d) if !d.is_empty() => format!("v{CURRENT_VERSION} → v{} · {d}", info.version),
+                _ => format!("v{CURRENT_VERSION} → v{}", info.version),
+            };
+            let notes_text = if info.notes.trim().is_empty() {
+                "No release notes provided.".to_string()
+            } else {
+                info.notes.clone()
+            };
+            let has_asset = info.asset.is_some();
+
+            body = body
+                .child(modal_header("Update Available", &subtitle, theme, oa_close.clone(), cx))
+                .child(
+                    div()
+                        .id("update-notes-scroll")
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .p(px(12.0))
+                        .rounded(px(7.0))
+                        .bg(theme.bg_subtle)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .font_family(crate::theme::MONO_FONT)
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(notes_text),
+                )
+                .when(!has_asset, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.warning_text)
+                            .child("No prebuilt archive matched this platform in latest.json. Download manually from GitHub Releases."),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(btn_ghost("upd-skip", theme).on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_skip(ModalAction::SkipUpdateVersion(ver.clone()), w, cx);
+                                })).child("Skip Version"))
+                                .child(btn_ghost("upd-gh", theme).on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_open_gh(ModalAction::OpenReleasesPage, w, cx);
+                                })).child("GitHub Release")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(btn_ghost("upd-later", theme).on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_close(ModalAction::Close, w, cx);
+                                })).child("Later"))
+                                .when(has_asset, |el| {
+                                    el.child(btn_primary("upd-install", "Update & Restart", theme).on_click(cx.listener(move |_, _, w, cx| {
+                                        oa_install(ModalAction::StartUpdateInstall, w, cx);
+                                    })))
+                                }),
+                        ),
+                );
+        }
+        UpdateState::Downloading { info, downloaded, total } => {
+            let ratio = total
+                .filter(|&t| t > 0)
+                .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let progress_label = match total {
+                Some(t) if *t > 0 => format!(
+                    "Downloading v{}… {} / {} ({:.0}%)",
+                    info.version,
+                    format_bytes_mb(*downloaded),
+                    format_bytes_mb(*t),
+                    ratio * 100.0
+                ),
+                _ => format!("Downloading v{}… {}", info.version, format_bytes_mb(*downloaded)),
+            };
+            body = body
+                .child(modal_header("Downloading Update", &format!("v{CURRENT_VERSION} → v{}", info.version), theme, oa_close, cx))
+                .child(div().text_size(px(12.5)).text_color(theme.text_muted).child(progress_label))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(8.0))
+                        .rounded(px(999.0))
+                        .bg(theme.bg_muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(524.0 * ratio))
+                                .bg(theme.brand_500),
+                        ),
+                );
+        }
+        UpdateState::Installing(info) => {
+            body = body
+                .child(modal_header("Installing Update", &format!("v{}", info.version), theme, oa_close, cx))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_muted)
+                        .child("Verifying SHA-256 checksum, replacing binary, and restarting Skiff…"),
+                );
+        }
+        UpdateState::Checking => {
+            body = body
+                .child(modal_header("Check for Updates", &format!("Current version: v{CURRENT_VERSION}"), theme, oa_close, cx))
+                .child(div().text_size(px(12.5)).text_color(theme.text_muted).child("Checking GitHub Releases…"));
+        }
+        UpdateState::UpToDate | UpdateState::Idle => {
+            body = body
+                .child(modal_header("Skiff is Up to Date", &format!("Current version: v{CURRENT_VERSION}"), theme, oa_close.clone(), cx))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(btn_outline("upd-recheck", "Check Again", theme).on_click(cx.listener(move |_, _, w, cx| {
+                            oa_retry(ModalAction::CheckForUpdates, w, cx);
+                        })))
+                        .child(btn_primary("upd-ok", "Close", theme).on_click(cx.listener(move |_, _, w, cx| {
+                            oa_close(ModalAction::Close, w, cx);
+                        }))),
+                );
+        }
+        UpdateState::Error(msg) => {
+            body = body
+                .child(modal_header("Update Failed", &format!("Current version: v{CURRENT_VERSION}"), theme, oa_close.clone(), cx))
+                .child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(7.0))
+                        .bg(theme.danger_bg_subtle)
+                        .border_1()
+                        .border_color(theme.danger_border_subtle)
+                        .text_size(px(12.0))
+                        .text_color(theme.danger_text)
+                        .child(msg.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(btn_ghost("upd-err-gh", theme).on_click(cx.listener(move |_, _, w, cx| {
+                            oa_open_gh(ModalAction::OpenReleasesPage, w, cx);
+                        })).child("Open GitHub Releases"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(btn_outline("upd-err-retry", "Retry", theme).on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_retry(ModalAction::CheckForUpdates, w, cx);
+                                })))
+                                .child(btn_ghost("upd-err-close", theme).on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_close(ModalAction::Close, w, cx);
+                                })).child("Close")),
+                        ),
+                );
+        }
+    }
+
+    body
 }
 
 fn render_shortcuts(
@@ -674,13 +945,19 @@ fn render_shortcuts(
     on_action: impl Fn(ModalAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     cx: &mut Context<crate::views::app::SkiffApp>,
 ) -> impl IntoElement {
+    let p = crate::theme::PRIMARY_KEY_LABEL;
+    let create_keys: &[&str] = if cfg!(target_os = "macos") {
+        &["⌘", "⇧", "C"]
+    } else {
+        &["Ctrl", "Shift", "N"]
+    };
     let items: &[(&[&str], &str)] = &[
-        (&["⌘", "K"], "Open Command Palette"),
-        (&["⌘", "⇧", "C"], "Create Resource"),
-        (&["⌘", "W"], "Close Current Tab"),
-        (&["⌘", "`"], "Toggle In-App Terminal"),
-        (&["⌘", ","], "Open Settings"),
-        (&["⌘", "/"], "Show Keyboard Shortcuts"),
+        (&[p, "K"], "Open Command Palette"),
+        (create_keys, "Create Resource"),
+        (&[p, "W"], "Close Current Tab"),
+        (&[p, "`"], "Toggle In-App Terminal"),
+        (&[p, ","], "Open Settings"),
+        (&[p, "/"], "Show Keyboard Shortcuts"),
         (&["G", "O"], "Go to Health Overview"),
         (&["G", "R"], "Go to Resources Overview"),
         (&["G", "N"], "Go to Nodes"),

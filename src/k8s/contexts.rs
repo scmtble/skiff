@@ -76,10 +76,9 @@ pub fn discover_kubeconfig_paths(custom: Option<&[String]>) -> Vec<PathBuf> {
         }
     }
     if paths.is_empty() {
-        if let Ok(env_val) = std::env::var("KUBECONFIG") {
-            for part in env_val.split(':').filter(|s| !s.trim().is_empty()) {
-                let pb = PathBuf::from(part.trim());
-                if pb.exists() && !paths.contains(&pb) {
+        if let Some(env_val) = std::env::var_os("KUBECONFIG") {
+            for pb in std::env::split_paths(&env_val) {
+                if !pb.as_os_str().is_empty() && pb.exists() && !paths.contains(&pb) {
                     paths.push(pb);
                 }
             }

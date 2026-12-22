@@ -273,7 +273,7 @@ impl Render for NamespacePicker {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                if event.modifiers().platform || event.modifiers().shift {
+                                if crate::theme::is_primary_modifier(&event.modifiers()) || event.modifiers().shift {
                                     this.toggle_ns(&ns_click, cx);
                                 } else {
                                     this.selected = vec![ns_click.clone()];

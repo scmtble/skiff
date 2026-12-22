@@ -367,8 +367,8 @@ impl ResourcesOverviewView {
                         .text_size(px(12.0))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(theme.text_default).child(p.name.clone()))
                         .child(div().w(px(120.0)).overflow_hidden().text_ellipsis().text_color(theme.text_subtle).child(p.namespace.clone().unwrap_or_default()))
-                        .child(div().w(px(110.0)).text_right().font_family("Menlo").text_size(px(11.0)).text_color(theme.text_muted).child(cpu_str))
-                        .child(div().w(px(120.0)).text_right().font_family("Menlo").text_size(px(11.0)).text_color(theme.text_muted).child(mem_str)),
+                        .child(div().w(px(110.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_muted).child(cpu_str))
+                        .child(div().w(px(120.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_muted).child(mem_str)),
                 );
             }
         }
@@ -458,7 +458,7 @@ fn usage_row(
                 .child(div().text_color(theme.text_muted).child(label.to_string()))
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::MONO_FONT)
                         .text_color(theme.text_default)
                         .child(format!("{used} / {cap}")),
                 ),
