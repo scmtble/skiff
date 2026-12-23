@@ -67,7 +67,7 @@ jobs:
       matrix:
         include:
           - platform: darwin-aarch64
-            os: macos-latest
+            os: [self-hosted, macOS, ARM64]
             target: aarch64-apple-darwin
             ext: tar.gz
           - platform: windows-x86_64
@@ -112,7 +112,7 @@ jobs:
         shell: bash
         run: |
           chmod +x scripts/package-macos-app.sh
-          mkdir -p dist
+          rm -rf dist && mkdir -p dist
           ASSET="skiff-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz"
           ./scripts/package-macos-app.sh \
             "target/${{ matrix.target }}/release/skiff" \

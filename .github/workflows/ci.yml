@@ -15,19 +15,22 @@ env:
 jobs:
   check-and-test:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.self_hosted && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macOS (aarch64)
             os: macos-latest
+            self_hosted: true
             target: aarch64-apple-darwin
           - name: Windows (x86_64)
             os: windows-latest
+            self_hosted: false
             target: x86_64-pc-windows-msvc
           - name: Linux (x86_64)
             os: ubuntu-latest
+            self_hosted: false
             target: x86_64-unknown-linux-gnu
 
     steps:

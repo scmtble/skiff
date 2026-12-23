@@ -12,8 +12,8 @@ use std::time::Duration;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_UPDATE_FEED_URL: &str =
-    "https://github.com/scmtble/skiff/releases/latest/download/latest.json";
-pub const RELEASES_PAGE_URL: &str = "https://github.com/scmtble/skiff/releases/latest";
+    "https://github.com/skiffio/skiff/releases/latest/download/latest.json";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/skiffio/skiff/releases/latest";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LatestManifest {
