@@ -382,7 +382,10 @@ pub fn render_explorer_shell(
                                 .child(icon_svg("icons/arrow-left.svg", 12.0, theme.icon_muted))
                                 .child("All Contexts"),
                         )
-                        .child(key_hint(&["⌘O"], theme)),
+                        .child(key_hint(
+                            &[if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" }],
+                            theme,
+                        )),
                 );
                 el.child(deferred(dd).with_priority(2))
             }),
@@ -419,7 +422,12 @@ pub fn render_explorer_shell(
                             .child(icon_svg("icons/search.svg", 13.0, theme.icon_muted))
                             .child(div().text_size(px(12.5)).text_color(theme.text_placeholder).child("Search")),
                     )
-                    .child(div().text_size(px(11.0)).text_color(theme.text_placeholder).child("⌘K")),
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_placeholder)
+                            .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" }),
+                    ),
             )
             .child(
                 div()
@@ -881,7 +889,7 @@ fn render_nav_leaf(
         .hover(|s| if is_active { s } else { s.bg(theme.bg_hover) })
         .cursor_pointer()
         .on_click(cx.listener(move |_, ev: &gpui::ClickEvent, w, cx| {
-            if ev.modifiers().platform {
+            if crate::theme::is_primary_modifier(&ev.modifiers()) {
                 oa_nav(SidebarAction::OpenNavInNewTab(p_nav.clone()), w, cx);
             } else {
                 oa_nav(SidebarAction::NavigateNav(p_nav.clone()), w, cx);

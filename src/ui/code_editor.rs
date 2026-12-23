@@ -97,8 +97,8 @@ impl CodeEditor {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
 
-        if ks.modifiers.platform {
-            match key {
+        if crate::theme::is_primary_modifier(&ks.modifiers) {
+            match key.to_ascii_lowercase().as_str() {
                 "c" => {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.value()));
                     cx.stop_propagation();
@@ -250,7 +250,7 @@ impl Render for CodeEditor {
             .border_color(if focused { theme.border_focus } else { theme.border_default })
             .rounded(px(6.0))
             .py(px(6.0))
-            .font_family("Menlo")
+            .font_family(crate::theme::MONO_FONT)
             .text_size(px(font_size))
             .cursor(if self.read_only { CursorStyle::Arrow } else { CursorStyle::IBeam })
             .track_focus(&self.focus_handle)

@@ -369,7 +369,7 @@ impl HomeView {
                                         .text_color(theme.text_default)
                                         .child("Refresh contexts"),
                                 )
-                                .child(key_hint(&["⌘", "R"], theme)),
+                                .child(key_hint(&[crate::theme::PRIMARY_KEY_LABEL, "R"], theme)),
                         ),
                     )
                     .with_priority(1),
@@ -417,7 +417,7 @@ impl HomeView {
                                 )
                             })
                             .when(self.search_query.is_empty(), |el| {
-                                el.child(key_hint(&["⌘", "F"], theme))
+                                el.child(key_hint(&[crate::theme::PRIMARY_KEY_LABEL, "F"], theme))
                             }),
                     )
                     .child(view_settings_btn),
@@ -709,7 +709,7 @@ impl HomeView {
                                     };
                                     this.selected_contexts.clear();
                                     oa_open(HomeAction::OpenContexts(target), window, cx);
-                                } else if ev.modifiers().platform || ev.modifiers().shift {
+                                } else if crate::theme::is_primary_modifier(&ev.modifiers()) || ev.modifiers().shift {
                                     if !this.selected_contexts.remove(&name_click) {
                                         this.selected_contexts.insert(name_click.clone());
                                     }

@@ -1055,7 +1055,7 @@ impl ResourceDetailView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.brand_400).font_family("Menlo").child(k.clone()))
+                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.brand_400).font_family(crate::theme::MONO_FONT).child(k.clone()))
                                         .child(
                                             div().flex().gap(px(6.0))
                                                 .child(
@@ -1080,7 +1080,7 @@ impl ResourceDetailView {
                                                 ),
                                         ),
                                 )
-                                .child(div().font_family("Menlo").text_size(px(11.5)).text_color(theme.text_muted).child(display_val)),
+                                .child(div().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_muted).child(display_val)),
                         );
                     }
                     scroll = scroll.child(sec_card);
@@ -1114,7 +1114,7 @@ impl ResourceDetailView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.brand_400).font_family("Menlo").child(k.clone()))
+                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.brand_400).font_family(crate::theme::MONO_FONT).child(k.clone()))
                                         .child(
                                             btn_ghost(gpui::SharedString::from(format!("cm-cpy-{k}")), theme)
                                                 .text_size(px(11.0))
@@ -1125,7 +1125,7 @@ impl ResourceDetailView {
                                                 .child("Copy"),
                                         ),
                                 )
-                                .child(div().font_family("Menlo").text_size(px(11.5)).text_color(theme.text_muted).child(val_str)),
+                                .child(div().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_muted).child(val_str)),
                         );
                     }
                     scroll = scroll.child(cm_card);
@@ -1186,7 +1186,7 @@ impl ResourceDetailView {
                                         .bg(theme.bg_default)
                                         .border_1()
                                         .border_color(theme.border_subtle)
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::MONO_FONT)
                                         .text_size(px(11.5))
                                         .text_color(theme.text_muted)
                                         .child(info.notes),
@@ -1247,7 +1247,7 @@ impl ResourceDetailView {
                         )
                         .child(
                             div().flex().items_center().gap(px(12.0))
-                                .child(div().text_size(px(11.0)).font_family("Menlo").text_color(theme.text_subtle).child(format!("{} restarts", pod.restarts)))
+                                .child(div().text_size(px(11.0)).font_family(crate::theme::MONO_FONT).text_color(theme.text_subtle).child(format!("{} restarts", pod.restarts)))
                                 .child(status_badge(pod.status_text.clone(), pod.severity, theme)),
                         ),
                 );
@@ -1363,7 +1363,7 @@ impl ResourceDetailView {
                 .flex_1()
                 .p(px(20.0))
                 .bg(theme.terminal_bg)
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT)
                 .text_size(px(log_font_size))
                 .text_color(theme.text_placeholder)
                 .child("Waiting for log output…")
@@ -1380,7 +1380,7 @@ impl ResourceDetailView {
                         .h(px(line_h))
                         .px(px(12.0))
                         .whitespace_nowrap()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::MONO_FONT)
                         .text_size(px(log_font_size));
                     for sp in spans {
                         let mut s = div().text_color(sp.color.unwrap_or(theme_copy.terminal_fg));
@@ -1417,7 +1417,7 @@ impl ResourceDetailView {
             .child(
                 div().flex().items_center().gap(px(8.0))
                     .child(icon_svg("icons/folder.svg", 14.0, theme.brand_400))
-                    .child(div().font_family("Menlo").text_size(px(12.0)).text_color(theme.text_default).child(cur_path.clone())),
+                    .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_default).child(cur_path.clone())),
             )
             .child(
                 div().flex().gap(px(6.0))
@@ -1498,10 +1498,10 @@ impl ResourceDetailView {
                                     13.0,
                                     if entry.is_dir { theme.brand_400 } else { theme.icon_muted },
                                 ))
-                                .child(div().font_family("Menlo").text_size(px(12.0)).text_color(theme.text_default).child(entry.name.clone())),
+                                .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_default).child(entry.name.clone())),
                         )
                         .child(
-                            div().flex().gap(px(14.0)).font_family("Menlo").text_size(px(11.0)).text_color(theme.text_subtle)
+                            div().flex().gap(px(14.0)).font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_subtle)
                                 .child(entry.size.clone())
                                 .child(entry.modified.clone()),
                         ),
@@ -1518,7 +1518,7 @@ impl ResourceDetailView {
                 .bg(theme.bg_subtle)
                 .p(px(12.0))
                 .overflow_y_scroll()
-                .font_family("Menlo")
+                .font_family(crate::theme::MONO_FONT)
                 .text_size(px(11.5))
                 .text_color(theme.text_muted)
                 .child(
@@ -1721,8 +1721,8 @@ impl ResourceDetailView {
                     .child(status_badge(ev.status_text.clone(), ev.severity, theme))
                     .child(div().w(px(130.0)).flex_shrink_0().font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_default).child(reason))
                     .child(div().flex_1().min_w_0().text_color(theme.text_muted).child(msg))
-                    .child(div().w(px(40.0)).text_right().font_family("Menlo").text_size(px(11.0)).text_color(theme.text_subtle).child(format!("×{count}")))
-                    .child(div().w(px(50.0)).text_right().font_family("Menlo").text_size(px(11.0)).text_color(theme.text_placeholder).child(age)),
+                    .child(div().w(px(40.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_subtle).child(format!("×{count}")))
+                    .child(div().w(px(50.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_placeholder).child(age)),
             );
         }
         scroll = scroll.child(card);
@@ -1741,7 +1741,7 @@ fn section_title(title: &str, theme: &ThemePalette) -> gpui::Div {
 fn meta_field(label: &str, value: String, mono: bool, theme: &ThemePalette) -> gpui::Div {
     let mut v = div().text_size(px(12.0)).text_color(theme.text_default);
     if mono {
-        v = v.font_family("Menlo").text_size(px(11.5));
+        v = v.font_family(crate::theme::MONO_FONT).text_size(px(11.5));
     }
     div()
         .flex()

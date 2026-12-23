@@ -17,7 +17,10 @@ use crate::views::modals::{ModalAction, ModalState, command_palette_entries, ren
 use crate::views::resource_detail::{DetailAction, ResourceDetailView};
 use crate::views::resource_list::{ListAction, ResourceListView};
 use crate::views::resources_overview::ResourcesOverviewView;
-use crate::views::terminal_dock::TerminalDock;
+use crate::updater::{
+    self, RELEASES_PAGE_URL, UpdateProgress, UpdateState,
+};
+use crate::views::terminal_dock::{TerminalDock, TerminalDockEvent};
 use crate::views::types::{ActiveModal, DeleteTarget, DetailSubTab, Route, TabContent, Toast, ToastKind, YAML_TEMPLATES};
 use gpui::{
     App, Bounds, Context, Entity, Focusable, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
@@ -44,6 +47,7 @@ actions!(
         ToggleTerminal,
         OpenSettings,
         OpenShortcuts,
+        CheckForUpdatesAction,
         SwitchTab1,
         SwitchTab2,
         SwitchTab3,
@@ -89,6 +93,7 @@ pub struct SkiffApp {
     terminal_dock: Entity<TerminalDock>,
     pub active_modal: Option<ActiveModal>,
     pub modal_state: ModalState,
+    update_state: UpdateState,
     toasts: Vec<Toast>,
     pending_g_chord: Option<Instant>,
     theme: ThemePalette,
@@ -173,6 +178,14 @@ impl SkiffApp {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&terminal_dock, |this, _, ev: &TerminalDockEvent, cx| {
+                match ev {
+                    TerminalDockEvent::OpenUpdateModal => {
+                        this.active_modal = Some(ActiveModal::Update);
+                        cx.notify();
+                    }
+                }
+            }),
         ];
 
         let mut app = Self {
@@ -191,6 +204,7 @@ impl SkiffApp {
             terminal_dock,
             active_modal: None,
             modal_state,
+            update_state: UpdateState::Idle,
             toasts: Vec::new(),
             pending_g_chord: None,
             theme,
@@ -213,7 +227,160 @@ impl SkiffApp {
             }
         }
 
+        if app.prefs.auto_check_updates {
+            app.schedule_startup_update_check(cx);
+        }
+
+        window.focus(&app.focus_handle, cx);
         app
+    }
+
+    fn schedule_startup_update_check(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.trigger_update_check(false, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+
+        let feed_url = updater::resolve_feed_url(self.prefs.update_feed_url.as_deref());
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::spawn(async move {
+            let res = updater::check_for_update(&feed_url).await;
+            let _ = tx.send(res).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(Some(info)) => {
+                            let is_skipped = !manual
+                                && this.prefs.skipped_version.as_deref() == Some(info.version.as_str());
+                            if is_skipped {
+                                this.update_state = UpdateState::Idle;
+                            } else {
+                                let ver = info.version.clone();
+                                this.update_state = UpdateState::Available(info);
+                                this.terminal_dock.update(cx, |d, cx| {
+                                    d.available_update_version = Some(ver.clone());
+                                    cx.notify();
+                                });
+                                if manual {
+                                    this.active_modal = Some(ActiveModal::Update);
+                                } else {
+                                    this.toast(
+                                        ToastKind::Info,
+                                        format!("Update available: v{ver}"),
+                                        Some("Click the Update badge at bottom-right to install".into()),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            this.update_state = UpdateState::UpToDate;
+                            this.terminal_dock.update(cx, |d, cx| {
+                                d.available_update_version = None;
+                                cx.notify();
+                            });
+                            if manual {
+                                this.toast(
+                                    ToastKind::Success,
+                                    format!("Skiff v{} is up to date", updater::CURRENT_VERSION),
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            tracing::warn!("Update check failed: {msg}");
+                            if manual {
+                                this.update_state = UpdateState::Error(msg.clone());
+                                this.toast(ToastKind::Error, "Update check failed", Some(msg), cx);
+                            } else {
+                                this.update_state = UpdateState::Idle;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_update_install(&mut self, cx: &mut Context<Self>) {
+        let info = match &self.update_state {
+            UpdateState::Available(info) => info.clone(),
+            _ => return,
+        };
+        self.update_state = UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total: None,
+        };
+        self.active_modal = Some(ActiveModal::Update);
+        cx.notify();
+
+        let (tx, rx) = async_channel::unbounded();
+        let info_bg = info.clone();
+        runtime::spawn(async move {
+            match updater::download_and_install(info_bg, tx.clone()).await {
+                Ok(()) => {
+                    let _ = tx.send(UpdateProgress::Done).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(UpdateProgress::Failed(format!("{e:#}"))).await;
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(ev) = rx.recv().await {
+                let mut should_quit = false;
+                let res = this.update(cx, |this, cx| match ev {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        this.update_state = UpdateState::Downloading {
+                            info: info.clone(),
+                            downloaded,
+                            total,
+                        };
+                        cx.notify();
+                    }
+                    UpdateProgress::Installing => {
+                        this.update_state = UpdateState::Installing(info.clone());
+                        cx.notify();
+                    }
+                    UpdateProgress::Done => {
+                        should_quit = true;
+                        cx.quit();
+                    }
+                    UpdateProgress::Failed(msg) => {
+                        this.update_state = UpdateState::Error(msg.clone());
+                        this.toast(ToastKind::Error, "Update failed", Some(msg), cx);
+                        cx.notify();
+                    }
+                });
+                if res.is_err() || should_quit {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn refresh_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -691,7 +858,10 @@ impl SkiffApp {
             HomeAction::OpenContexts(ctxs) => self.open_contexts(ctxs, cx),
             HomeAction::OpenTerminal(ctxs) => {
                 let ctx = ctxs.into_iter().next();
-                let _ = self.terminal_dock.update(cx, |d, cx| d.open_target(TerminalTarget::LocalShell { context: ctx }, window, cx));
+                if let Err(e) = self.terminal_dock.update(cx, |d, cx| d.open_target(TerminalTarget::LocalShell { context: ctx }, window, cx)) {
+                    self.toast(ToastKind::Error, "Terminal failed", Some(format!("{e:#}")), cx);
+                }
+                cx.notify();
             }
             HomeAction::RefreshContexts => {
                 self.contexts = load_contexts(self.prefs.kubeconfigs.as_deref());
@@ -866,7 +1036,9 @@ impl SkiffApp {
             ModalAction::OpenTerminal => {
                 self.active_modal = None;
                 let ctx = self.active_contexts.first().cloned();
-                self.terminal_dock.update(cx, |d, cx| d.toggle(ctx, window, cx));
+                if let Err(e) = self.terminal_dock.update(cx, |d, cx| d.toggle(ctx, window, cx)) {
+                    self.toast(ToastKind::Error, "Terminal failed", Some(format!("{e:#}")), cx);
+                }
                 cx.notify();
             }
             ModalAction::OpenCreateResource => {
@@ -1053,6 +1225,36 @@ impl SkiffApp {
                 self.prefs.save();
                 cx.notify();
             }
+            ModalAction::SetAutoCheckUpdates(enabled) => {
+                self.prefs.auto_check_updates = enabled;
+                self.prefs.save();
+                cx.notify();
+            }
+            ModalAction::CheckForUpdates => {
+                self.trigger_update_check(true, cx);
+            }
+            ModalAction::OpenUpdateModal => {
+                self.active_modal = Some(ActiveModal::Update);
+                cx.notify();
+            }
+            ModalAction::StartUpdateInstall => {
+                self.start_update_install(cx);
+            }
+            ModalAction::SkipUpdateVersion(ver) => {
+                self.prefs.skipped_version = Some(ver.clone());
+                self.prefs.save();
+                self.update_state = UpdateState::Idle;
+                self.terminal_dock.update(cx, |d, cx| {
+                    d.available_update_version = None;
+                    cx.notify();
+                });
+                self.active_modal = None;
+                self.toast(ToastKind::Info, format!("Skipped v{ver}"), None, cx);
+                cx.notify();
+            }
+            ModalAction::OpenReleasesPage => {
+                let _ = open::that(RELEASES_PAGE_URL);
+            }
         }
     }
 
@@ -1172,9 +1374,12 @@ impl SkiffApp {
                                     .detach();
                                 }
                                 ListAction::OpenShell { context, namespace, pod } => {
-                                    let _ = app.terminal_dock.update(cx, |dock, cx| {
+                                    if let Err(e) = app.terminal_dock.update(cx, |dock, cx| {
                                         dock.open_target(TerminalTarget::PodExec { context, namespace, pod, container: None }, window, cx)
-                                    });
+                                    }) {
+                                        app.toast(ToastKind::Error, "Pod shell failed", Some(format!("{e:#}")), cx);
+                                    }
+                                    cx.notify();
                                 }
                                 ListAction::OpenPortForward { context, namespace, kind, name } => {
                                     app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value("80", cx));
@@ -1234,14 +1439,20 @@ impl SkiffApp {
                                     app.open_detail(context, namespace, name, spec, DetailSubTab::Overview, false, cx);
                                 }
                                 DetailAction::OpenShell { context, namespace, pod, container } => {
-                                    let _ = app.terminal_dock.update(cx, |dock, cx| {
+                                    if let Err(e) = app.terminal_dock.update(cx, |dock, cx| {
                                         dock.open_target(TerminalTarget::PodExec { context, namespace, pod, container }, window, cx)
-                                    });
+                                    }) {
+                                        app.toast(ToastKind::Error, "Pod shell failed", Some(format!("{e:#}")), cx);
+                                    }
+                                    cx.notify();
                                 }
                                 DetailAction::OpenNodeShell { context, node } => {
-                                    let _ = app.terminal_dock.update(cx, |dock, cx| {
+                                    if let Err(e) = app.terminal_dock.update(cx, |dock, cx| {
                                         dock.open_target(TerminalTarget::NodeShell { context, node }, window, cx)
-                                    });
+                                    }) {
+                                        app.toast(ToastKind::Error, "Node shell failed", Some(format!("{e:#}")), cx);
+                                    }
+                                    cx.notify();
                                 }
                                 DetailAction::OpenPortForward { context, namespace, kind, name, port } => {
                                     app.modal_state.pf_target_input.update(cx, |i, cx| i.set_value(port.to_string(), cx));
@@ -1405,6 +1616,7 @@ impl Render for SkiffApp {
                 &self.crds,
                 &pfs,
                 &self.active_contexts,
+                &self.update_state,
                 &theme,
                 move |action, window, cx| {
                     let weak = weak.clone();
@@ -1475,10 +1687,17 @@ impl Render for SkiffApp {
                     let y = f32::from(ev.position.y);
                     this.terminal_dock.update(cx, |d, cx| d.handle_window_resize_move(y, window, cx));
                 }
+                if this.terminal_dock.read(cx).is_selecting() {
+                    let pos = ev.position;
+                    this.terminal_dock.update(cx, |d, cx| d.handle_window_selection_move(pos, cx));
+                }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.sidebar.dragging_resize = false;
-                this.terminal_dock.update(cx, |d, _| d.end_resize());
+                this.terminal_dock.update(cx, |d, cx| {
+                    d.end_resize();
+                    d.end_selection(cx);
+                });
             }))
             .on_key_down(cx.listener(Self::handle_global_key))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
@@ -1557,7 +1776,9 @@ impl Render for SkiffApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 let ctx = this.active_contexts.first().cloned();
-                this.terminal_dock.update(cx, |d, cx| d.toggle(ctx, window, cx));
+                if let Err(e) = this.terminal_dock.update(cx, |d, cx| d.toggle(ctx, window, cx)) {
+                    this.toast(ToastKind::Error, "Terminal failed", Some(format!("{e:#}")), cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
@@ -1567,6 +1788,10 @@ impl Render for SkiffApp {
             .on_action(cx.listener(|this, _: &OpenShortcuts, _, cx| {
                 this.active_modal = Some(ActiveModal::Shortcuts);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdatesAction, _, cx| {
+                this.active_modal = Some(ActiveModal::Update);
+                this.trigger_update_check(true, cx);
             }))
             .on_action(cx.listener(|this, _: &SwitchTab1, _, cx| this.switch_to_tab(0, cx)))
             .on_action(cx.listener(|this, _: &SwitchTab2, _, cx| this.switch_to_tab(1, cx)))
@@ -1581,9 +1806,7 @@ impl Render for SkiffApp {
                 cx.quit();
             })
             .child(div().flex_1().min_h_0().w_full().child(main_area))
-            .when(self.route == Route::Explorer || self.terminal_dock.read(cx).is_expanded(), |el| {
-                el.child(self.terminal_dock.clone())
-            })
+            .child(self.terminal_dock.clone())
             .when_some(modal_el, |el, m| el.child(m))
             .when_some(toasts_el, |el, t| el.child(t))
     }
@@ -1592,6 +1815,7 @@ impl Render for SkiffApp {
 pub fn run_app() {
     application().with_assets(Assets).run(|cx: &mut App| {
         register_input_keybindings(cx);
+        #[cfg(target_os = "macos")]
         cx.bind_keys([
             KeyBinding::new("cmd-k", OpenCommandPalette, None),
             KeyBinding::new("cmd-shift-c", OpenCreateResource, None),
@@ -1620,12 +1844,42 @@ pub fn run_app() {
             KeyBinding::new("cmd-9", SwitchTab9, None),
             KeyBinding::new("cmd-q", QuitApp, None),
         ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            KeyBinding::new("ctrl-k", OpenCommandPalette, None),
+            KeyBinding::new("ctrl-shift-n", OpenCreateResource, None),
+            KeyBinding::new("ctrl-t", DuplicateTab, None),
+            KeyBinding::new("ctrl-w", CloseTab, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("alt-left", TabBack, None),
+            KeyBinding::new("ctrl-[", TabBack, None),
+            KeyBinding::new("alt-right", TabForward, None),
+            KeyBinding::new("ctrl-]", TabForward, None),
+            KeyBinding::new("ctrl-o", GoHomeAction, None),
+            KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("ctrl-r", RefreshActive, None),
+            KeyBinding::new("ctrl-`", ToggleTerminal, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("ctrl-/", OpenShortcuts, None),
+            KeyBinding::new("ctrl-1", SwitchTab1, None),
+            KeyBinding::new("ctrl-2", SwitchTab2, None),
+            KeyBinding::new("ctrl-3", SwitchTab3, None),
+            KeyBinding::new("ctrl-4", SwitchTab4, None),
+            KeyBinding::new("ctrl-5", SwitchTab5, None),
+            KeyBinding::new("ctrl-6", SwitchTab6, None),
+            KeyBinding::new("ctrl-7", SwitchTab7, None),
+            KeyBinding::new("ctrl-8", SwitchTab8, None),
+            KeyBinding::new("ctrl-9", SwitchTab9, None),
+            KeyBinding::new("ctrl-q", QuitApp, None),
+        ]);
 
         cx.set_menus(vec![
             Menu {
                 name: "Skiff".into(),
                 items: vec![
                     MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::action("Check for Updates…", CheckForUpdatesAction),
                     MenuItem::action("Keyboard Shortcuts", OpenShortcuts),
                     MenuItem::separator(),
                     MenuItem::action("Quit Skiff", QuitApp),
@@ -1656,8 +1910,12 @@ pub fn run_app() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Skiff".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(14.0))),
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(point(px(14.0), px(14.0)))
+                    } else {
+                        None
+                    },
                 }),
                 ..Default::default()
             },

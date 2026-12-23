@@ -2,6 +2,29 @@ use crate::k8s::resources::StatusSeverity;
 use gpui::{Hsla, WindowAppearance, hsla, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
+pub const MONO_FONT: &str = if cfg!(target_os = "windows") {
+    "Consolas"
+} else if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "monospace"
+};
+
+pub const PRIMARY_KEY_LABEL: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
+
+/// Platform-standard primary modifier: Cmd on macOS, Ctrl on Windows/Linux.
+pub fn is_primary_modifier(m: &gpui::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        m.platform
+    } else {
+        m.control
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {

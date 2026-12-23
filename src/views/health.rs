@@ -551,9 +551,9 @@ impl HealthView {
                                 .text_size(px(12.0))
                                 .child(status_dot(StatusSeverity::Warning, 6.0, theme))
                                 .child(div().w(px(120.0)).flex_shrink_0().text_color(theme.warning_text).font_weight(gpui::FontWeight::MEDIUM).child(reason))
-                                .child(div().w(px(180.0)).flex_shrink_0().overflow_hidden().text_ellipsis().text_color(theme.text_muted).font_family("Menlo").text_size(px(11.0)).child(obj))
+                                .child(div().w(px(180.0)).flex_shrink_0().overflow_hidden().text_ellipsis().text_color(theme.text_muted).font_family(crate::theme::MONO_FONT).text_size(px(11.0)).child(obj))
                                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(theme.text_subtle).child(msg))
-                                .child(div().w(px(48.0)).flex_shrink_0().text_right().text_color(theme.text_placeholder).font_family("Menlo").text_size(px(11.0)).child(age)),
+                                .child(div().w(px(48.0)).flex_shrink_0().text_right().text_color(theme.text_placeholder).font_family(crate::theme::MONO_FONT).text_size(px(11.0)).child(age)),
                         );
                     }
                 }

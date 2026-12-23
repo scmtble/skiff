@@ -37,10 +37,22 @@ pub fn register_input_keybindings(cx: &mut App) {
         KeyBinding::new("right", Right, Some("SkiffInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("SkiffInput")),
         KeyBinding::new("shift-right", SelectRight, Some("SkiffInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-a", SelectAll, Some("SkiffInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-v", Paste, Some("SkiffInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", Copy, Some("SkiffInput")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-x", Cut, Some("SkiffInput")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-a", SelectAll, Some("SkiffInput")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-v", Paste, Some("SkiffInput")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", Copy, Some("SkiffInput")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-x", Cut, Some("SkiffInput")),
         KeyBinding::new("home", Home, Some("SkiffInput")),
         KeyBinding::new("end", End, Some("SkiffInput")),
         KeyBinding::new("enter", Enter, Some("SkiffInput")),
@@ -639,7 +651,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move));
 
         if self.mono {
-            el = el.font_family("Menlo");
+            el = el.font_family(crate::theme::MONO_FONT);
         }
 
         el.child(TextElement {

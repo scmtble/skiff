@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0). Must match Cargo.toml version.'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      pub_date: ${{ steps.meta.outputs.pub_date }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag & Cargo.toml version
+        id: meta
+        shell: python3 {0}
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          import datetime, os, sys, tomllib
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ["REF_NAME"]).strip()
+          if not tag.startswith("v"):
+              sys.exit(f"Tag must start with 'v', got: {tag}")
+          version = tag[1:]
+
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["package"]["version"]
+          if cargo_ver != version:
+              sys.exit(
+                  f"Version mismatch: tag is {tag} ({version}) but Cargo.toml has {cargo_ver}. "
+                  "Bump Cargo.toml before tagging to prevent updater version mismatch."
+              )
+
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"pub_date={pub_date}\n")
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+          - platform: darwin-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            ext: tar.gz
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package macOS Skiff.app (.tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          chmod +x scripts/package-macos-app.sh
+          mkdir -p dist
+          ASSET="skiff-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz"
+          ./scripts/package-macos-app.sh \
+            "target/${{ matrix.target }}/release/skiff" \
+            "${{ needs.prepare.outputs.version }}" \
+            "dist/${ASSET}"
+          SHA256="$(shasum -a 256 "dist/${ASSET}" | awk '{print $1}')"
+          printf '{"platform":"%s","asset":"%s","sha256":"%s"}\n' \
+            "${{ matrix.platform }}" "${ASSET}" "${SHA256}" > "dist/${{ matrix.platform }}.meta.json"
+
+      - name: Package Windows (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $asset = "skiff-$ver-${{ matrix.platform }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/skiff.exe" -DestinationPath "dist/$asset" -Force
+          $sha = (Get-FileHash -Algorithm SHA256 "dist/$asset").Hash.ToLower()
+          @{ platform = "${{ matrix.platform }}"; asset = $asset; sha256 = $sha } |
+            ConvertTo-Json -Compress |
+            Set-Content -NoNewline -Encoding UTF8 "dist/${{ matrix.platform }}.meta.json"
+
+      - name: Package Linux (.tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          ASSET="skiff-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}.tar.gz"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${ASSET}" skiff
+          SHA256="$(sha256sum "dist/${ASSET}" | awk '{print $1}')"
+          printf '{"platform":"%s","asset":"%s","sha256":"%s"}\n' \
+            "${{ matrix.platform }}" "${ASSET}" "${SHA256}" > "dist/${{ matrix.platform }}.meta.json"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Generate latest.json & Publish Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate latest.json, SHA256SUMS.txt, and release notes
+        shell: python3 {0}
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUB_DATE: ${{ needs.prepare.outputs.pub_date }}
+        run: |
+          import glob, json, os, subprocess
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          pub_date = os.environ["PUB_DATE"]
+
+          # Build concise release notes from commits since previous tag
+          prev_tag = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+              capture_output=True, text=True
+          )
+          log_range = f"{prev_tag.stdout.strip()}..{tag}" if prev_tag.returncode == 0 else tag
+          commits = subprocess.run(
+              ["git", "log", log_range, "--no-merges", "--pretty=format:- %s (%h)"],
+              capture_output=True, text=True
+          ).stdout.strip()
+          notes = commits or f"Release {tag}"
+
+          platforms = {}
+          checksum_lines = []
+          for meta_path in sorted(glob.glob("release-assets/*.meta.json")):
+              with open(meta_path, "r", encoding="utf-8") as f:
+                  m = json.load(f)
+              asset = m["asset"]
+              sha256 = m["sha256"]
+              platforms[m["platform"]] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{asset}",
+                  "sha256": sha256,
+              }
+              checksum_lines.append(f"{sha256}  {asset}")
+              os.remove(meta_path)
+
+          manifest = {
+              "version": version,
+              "pub_date": pub_date,
+              "notes": notes,
+              "platforms": platforms,
+          }
+          with open("release-assets/latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+
+          with open("release-assets/SHA256SUMS.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(checksum_lines) + "\n")
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(f"## Skiff {tag}\n\n{notes}\n")
+
+          print(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Skiff $TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi
