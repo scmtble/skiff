@@ -1,17 +1,21 @@
+use crate::k8s::cache::{WatchSubscription, wait_any_change};
 use crate::k8s::contexts::ClusterPool;
-use crate::k8s::resources::{ResourceItem, ResourceSpec, StatusSeverity, find_spec_by_path};
+use crate::k8s::resources::{
+    ResourceItem, ResourceSpec, StatusSeverity, find_spec_by_path, format_bytes_parts,
+    format_cpu_parts, workload_selector_matches,
+};
 use crate::k8s::runtime;
-use crate::k8s::watcher::{WatchUpdate, fetch_node_metrics, fetch_pod_metrics, fetch_resource_list, start_resource_watch};
 use crate::theme::ThemePalette;
 use crate::ui::components::{
-    btn_danger, btn_ghost, context_pill, empty_state, icon_svg, status_dot,
+    btn_danger, btn_ghost, btn_outline, context_pill, empty_state, icon_svg, no_window_drag,
+    status_dot, window_header_bar,
 };
 use crate::ui::namespace_picker::{NamespacePicker, NamespacePickerEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
-use crate::views::types::{DeleteTarget, DetailSubTab};
+use crate::views::types::{CompareTarget, DeleteTarget, DetailSubTab};
 use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    Subscription, UniformListScrollHandle, div, prelude::*, px, uniform_list,
+    ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    ScrollHandle, Subscription, UniformListScrollHandle, div, point, prelude::*, px, uniform_list,
 };
 use std::collections::{HashMap, HashSet};
 use tokio::task::AbortHandle;
@@ -25,7 +29,6 @@ pub enum ListAction {
         subtab: DetailSubTab,
         new_tab: bool,
     },
-    CreateResource(ResourceSpec),
     Delete(Vec<DeleteTarget>),
     Scale {
         context: String,
@@ -54,7 +57,19 @@ pub enum ListAction {
     OpenPortForwardsModal,
     OpenSettings,
     CycleTheme,
+    Compare(CompareTarget, CompareTarget),
     NamespacesChanged(Vec<String>),
+    ColumnWidthsChanged {
+        path: String,
+        widths: HashMap<String, f32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DraggingCol {
+    title: String,
+    start_x: f32,
+    start_w: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -82,12 +97,17 @@ pub struct ResourceListView {
     filter_input: Entity<TextInput>,
     filter_query: String,
     loading: bool,
-    pending_contexts: HashSet<String>,
     cached_metrics: HashMap<(String, String), (f64, u64)>,
-    cached_node_alloc: HashMap<(String, String), (usize, f64, u64)>,
+    cached_node_alloc: HashMap<(String, String), (usize, usize, f64, u64)>,
+    cached_workload_pods: Vec<ResourceItem>,
+    col_widths: HashMap<String, f32>,
+    dragging_col: Option<DraggingCol>,
+    pending_col_widths_emit: Option<HashMap<String, f32>>,
     errors: HashMap<String, String>,
     abort_handles: Vec<AbortHandle>,
     scroll_handle: UniformListScrollHandle,
+    hscroll: ScrollHandle,
+    hscroll_drag: Option<(f32, f32, f32, f32)>,
     focus_handle: FocusHandle,
     _watch_task: Option<gpui::Task<()>>,
     _metrics_task: Option<gpui::Task<()>>,
@@ -117,10 +137,11 @@ impl ResourceListView {
         contexts: Vec<String>,
         namespaces: Vec<String>,
         available_namespaces: Vec<String>,
+        saved_col_widths: HashMap<String, f32>,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter_input = cx.new(|cx| TextInput::new("Filter...", theme, cx));
+        let filter_input = cx.new(|cx| TextInput::new("Filter...", theme, cx).with_text_size(14.0));
         let sub = cx.subscribe(&filter_input, |this, _, ev: &TextInputEvent, cx| match ev {
             TextInputEvent::Changed(val) => {
                 this.filter_query = val.clone();
@@ -144,6 +165,15 @@ impl ResourceListView {
             this.restart_watch(cx);
         });
 
+        let init_cols = spec.columns();
+        let (default_sort_col, default_sort_asc) = if let Some(idx) = init_cols.iter().position(|c| c.title == "Name") {
+            (idx, true)
+        } else if let Some(idx) = init_cols.iter().position(|c| c.title == "Last Seen") {
+            (idx, false)
+        } else {
+            (0, true)
+        };
+
         let mut view = Self {
             spec,
             pool,
@@ -157,17 +187,22 @@ impl ResourceListView {
             focused_idx: None,
             anchor_idx: None,
             row_menu: None,
-            sort_col: 0,
-            sort_asc: true,
+            sort_col: default_sort_col,
+            sort_asc: default_sort_asc,
             filter_input,
             filter_query: String::new(),
             loading: true,
-            pending_contexts: HashSet::new(),
             cached_metrics: HashMap::new(),
             cached_node_alloc: HashMap::new(),
+            cached_workload_pods: Vec::new(),
+            col_widths: saved_col_widths,
+            dragging_col: None,
+            pending_col_widths_emit: None,
             errors: HashMap::new(),
             abort_handles: Vec::new(),
             scroll_handle: UniformListScrollHandle::new(),
+            hscroll: ScrollHandle::new(),
+            hscroll_drag: None,
             focus_handle: cx.focus_handle(),
             _watch_task: None,
             _metrics_task: None,
@@ -186,6 +221,29 @@ impl ResourceListView {
     pub fn is_input_focused(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
         self.filter_input.read(cx).focus_handle(cx).is_focused(window)
             || self.ns_picker.read(cx).is_input_focused(window, cx)
+    }
+
+    pub fn is_dragging_col(&self) -> bool {
+        self.dragging_col.is_some()
+    }
+
+    pub fn handle_window_col_resize_move(&mut self, x: f32, cx: &mut Context<Self>) {
+        if let Some(ref drag) = self.dragging_col {
+            let new_w = (drag.start_w + (x - drag.start_x)).clamp(56.0, 900.0);
+            self.col_widths.insert(drag.title.clone(), new_w);
+            cx.notify();
+        }
+    }
+
+    pub fn end_col_resize(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_col.take().is_some() {
+            self.pending_col_widths_emit = Some(self.col_widths.clone());
+            cx.notify();
+        }
+    }
+
+    fn effective_col_width(&self, title: &str, default_w: f32) -> f32 {
+        self.col_widths.get(title).copied().unwrap_or(default_w)
     }
 
     pub fn sync_theme(&mut self, theme: ThemePalette, cx: &mut Context<Self>) {
@@ -226,6 +284,10 @@ impl ResourceListView {
         }
     }
 
+    fn is_workload_kind(kind: &str) -> bool {
+        matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Rollout")
+    }
+
     fn apply_cached_metric(&self, item: &mut ResourceItem) {
         if matches!(item.kind.as_str(), "Pod" | "Node") {
             let key = Self::metric_key(item);
@@ -233,82 +295,238 @@ impl ResourceListView {
                 item.apply_metrics(Some(cpu), Some(mem));
             }
             if item.kind == "Node" {
-                if let Some(&(pods, cpu_req, mem_req)) = self.cached_node_alloc.get(&key) {
-                    item.apply_node_allocation(pods, cpu_req, mem_req);
+                if let Some(&(pods, ds_pods, cpu_req, mem_req)) = self.cached_node_alloc.get(&key) {
+                    item.apply_node_allocation(pods, ds_pods, cpu_req, mem_req);
                 }
+            }
+        } else if Self::is_workload_kind(&item.kind) {
+            let mut sum_cpu = 0.0;
+            let mut sum_mem = 0u64;
+            let mut matched_any = false;
+            for pod in &self.cached_workload_pods {
+                let phase = pod.raw.pointer("/status/phase").and_then(|v| v.as_str()).unwrap_or("");
+                if phase == "Failed" || phase == "Succeeded" {
+                    continue;
+                }
+                if workload_selector_matches(item, pod) {
+                    let pkey = Self::metric_key(pod);
+                    if let Some(&(cpu, mem)) = self.cached_metrics.get(&pkey) {
+                        sum_cpu += cpu;
+                        sum_mem = sum_mem.saturating_add(mem);
+                        matched_any = true;
+                    }
+                }
+            }
+            if matched_any {
+                item.apply_metrics(Some(sum_cpu), Some(sum_mem));
             }
         }
     }
 
+    fn compute_node_alloc(pods: &[ResourceItem]) -> HashMap<(String, String), (usize, usize, f64, u64)> {
+        let mut node_alloc: HashMap<(String, String), (usize, usize, f64, u64)> = HashMap::new();
+        for p in pods {
+            let phase = p.raw.pointer("/status/phase").and_then(|v| v.as_str()).unwrap_or("");
+            if phase == "Failed" || phase == "Succeeded" {
+                continue;
+            }
+            if let Some(nn) = p.raw.pointer("/spec/nodeName").and_then(|v| v.as_str()) {
+                let is_ds = p.owner_refs.iter().any(|o| o.kind == "DaemonSet");
+                let entry = node_alloc
+                    .entry((p.context.clone(), nn.to_string()))
+                    .or_insert((0, 0, 0.0, 0));
+                entry.0 += 1;
+                if is_ds {
+                    entry.1 += 1;
+                }
+                entry.2 += p.cpu_req_m.unwrap_or(0.0);
+                entry.3 += p.mem_req_bytes.unwrap_or(0);
+            }
+        }
+        node_alloc
+    }
+
     pub fn restart_watch(&mut self, cx: &mut Context<Self>) {
+        self.start_watch_inner(false, cx);
+    }
+
+    pub fn force_resync_watch(&mut self, cx: &mut Context<Self>) {
+        self.start_watch_inner(true, cx);
+    }
+
+    fn start_watch_inner(&mut self, force_resync: bool, cx: &mut Context<Self>) {
         for h in self.abort_handles.drain(..) {
             h.abort();
         }
-        self.items_by_uid.clear();
-        self.filtered_uids.clear();
+        self._watch_task = None;
+        self._metrics_task = None;
         self.selected_uids.clear();
         self.focused_idx = None;
         self.errors.clear();
-        self.pending_contexts = self.contexts.iter().cloned().collect();
-        self.loading = !self.pending_contexts.is_empty();
-        cx.notify();
 
-        let (tx, rx) = async_channel::unbounded();
-        self.abort_handles = start_resource_watch(
-            self.pool.clone(),
-            self.contexts.clone(),
-            self.namespaces.clone(),
-            self.spec.clone(),
-            tx,
-        );
-
+        let store = self.pool.store().clone();
         let is_pod = self.spec.kind == "Pod";
         let is_node = self.spec.kind == "Node";
-        let pool_m = self.pool.clone();
-        let ctxs_m = self.contexts.clone();
+        let is_workload = Self::is_workload_kind(&self.spec.kind);
+        let pod_spec = find_spec_by_path("v1/Pod", &[]);
+
+        // 0ms Instant Hydration from shared ResourceStore & MetricsCache
+        self.cached_metrics.clear();
+        for c in &self.contexts {
+            if is_node {
+                if let Some(nm) = store.peek_node_metrics(c) {
+                    for (k, v) in nm {
+                        self.cached_metrics.insert((c.clone(), k), (v.cpu_m, v.mem_bytes));
+                    }
+                }
+            } else if is_pod || is_workload {
+                if let Some(pm) = store.peek_pod_metrics(c) {
+                    for (k, v) in pm {
+                        self.cached_metrics.insert((c.clone(), k), (v.cpu_m, v.mem_bytes));
+                    }
+                }
+            }
+        }
+        if is_node || is_workload {
+            let mut cached_pods = Vec::new();
+            if let Some(ref ps) = pod_spec {
+                let pod_nss: &[String] = if is_node { &[] } else { &self.namespaces };
+                for c in &self.contexts {
+                    if let Some(items) = store.query(c, pod_nss, ps) {
+                        cached_pods.extend(items);
+                    }
+                }
+            }
+            if is_node {
+                self.cached_node_alloc = Self::compute_node_alloc(&cached_pods);
+            } else {
+                self.cached_workload_pods = cached_pods;
+            }
+        }
+
+        self.items_by_uid.clear();
+        let mut hydrated_any = false;
+        for c in &self.contexts {
+            if let Some(items) = store.query(c, &self.namespaces, &self.spec) {
+                hydrated_any = true;
+                for mut it in items {
+                    self.apply_cached_metric(&mut it);
+                    self.items_by_uid.insert(it.uid.clone(), it);
+                }
+            }
+        }
+        self.loading = !self.contexts.is_empty() && !hydrated_any;
+        self.rebuild_filtered();
+        cx.notify();
+
+        if self.contexts.is_empty() {
+            return;
+        }
+
+        // Subscribe to shared, deduplicated Watch streams (with 60s grace TTL on drop)
+        let pool = self.pool.clone();
+        let ctxs = self.contexts.clone();
+        let nss = self.namespaces.clone();
+        let spec = self.spec.clone();
+        let (tx, rx) = async_channel::bounded::<(Vec<ResourceItem>, Option<Vec<ResourceItem>>, HashMap<String, String>, bool)>(4);
+
+        let watch_handle = runtime::spawn(async move {
+            let store = pool.store().clone();
+            let mut main_subs: Vec<WatchSubscription> = ctxs
+                .iter()
+                .map(|c| {
+                    if force_resync {
+                        store.force_resync(&pool, c, &nss, &spec)
+                    } else {
+                        store.subscribe(&pool, c, &nss, &spec)
+                    }
+                })
+                .collect();
+
+            // Also subscribe to shared v1/Pod Watch for Node allocation & Workload live metrics
+            let mut pod_subs: Vec<WatchSubscription> = if (is_node || is_workload) && pod_spec.is_some() {
+                let ps = pod_spec.as_ref().unwrap();
+                let pod_nss: &[String] = if is_node { &[] } else { &nss };
+                ctxs.iter()
+                    .map(|c| store.subscribe(&pool, c, pod_nss, ps))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let collect_and_send = |main_subs: &[WatchSubscription], pod_subs: &[WatchSubscription]| {
+                let mut items = Vec::new();
+                let mut errors = HashMap::new();
+                let mut any_loading = false;
+                for s in main_subs {
+                    items.extend(s.items(&nss, spec.namespaced));
+                    let st = s.status();
+                    if st.loading {
+                        any_loading = true;
+                    }
+                    if let Some(err) = st.error {
+                        errors.insert(s.context().to_string(), err);
+                    }
+                }
+                let pods = if !pod_subs.is_empty() {
+                    let pod_nss: &[String] = if is_node { &[] } else { &nss };
+                    let mut all_p = Vec::new();
+                    for ps in pod_subs {
+                        all_p.extend(ps.items(pod_nss, true));
+                    }
+                    Some(all_p)
+                } else {
+                    None
+                };
+                let is_loading = any_loading && items.is_empty();
+                (items, pods, errors, is_loading)
+            };
+
+            // Initial sync right after subscribing
+            let payload = collect_and_send(&main_subs, &pod_subs);
+            if tx.send(payload).await.is_err() {
+                return;
+            }
+
+            loop {
+                let changed = if pod_subs.is_empty() {
+                    wait_any_change(&mut main_subs).await
+                } else {
+                    tokio::select! {
+                        ok = wait_any_change(&mut main_subs) => ok,
+                        ok = wait_any_change(&mut pod_subs) => ok,
+                    }
+                };
+                if !changed {
+                    break;
+                }
+                let payload = collect_and_send(&main_subs, &pod_subs);
+                if tx.send(payload).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.abort_handles.push(watch_handle.abort_handle());
 
         self._watch_task = Some(cx.spawn(async move |this, cx| {
-            let mut count = 0usize;
-            while let Ok(update) = rx.recv().await {
+            while let Ok((items, maybe_pods, errors, loading)) = rx.recv().await {
                 let res = this.update(cx, |this, cx| {
-                    match update {
-                        WatchUpdate::Loading { context } => {
-                            this.pending_contexts.insert(context);
-                            this.loading = true;
-                        }
-                        WatchUpdate::Snapshot { context, items } => {
-                            this.items_by_uid.retain(|_, v| v.context != context);
-                            for mut it in items {
-                                this.apply_cached_metric(&mut it);
-                                this.items_by_uid.insert(it.uid.clone(), it);
-                            }
-                            this.errors.remove(&context);
-                            this.pending_contexts.remove(&context);
-                            this.loading = !this.pending_contexts.is_empty();
-                            this.rebuild_filtered();
-                        }
-                        WatchUpdate::Upsert { context, mut item } => {
-                            this.apply_cached_metric(&mut item);
-                            this.items_by_uid.insert(item.uid.clone(), item);
-                            this.errors.remove(&context);
-                            this.pending_contexts.remove(&context);
-                            this.loading = !this.pending_contexts.is_empty();
-                            count += 1;
-                            if count <= 50 || count % 10 == 0 || rx.is_empty() {
-                                this.rebuild_filtered();
-                            }
-                        }
-                        WatchUpdate::Delete { uid, .. } => {
-                            this.items_by_uid.remove(&uid);
-                            this.selected_uids.remove(&uid);
-                            this.rebuild_filtered();
-                        }
-                        WatchUpdate::Error { context, message } => {
-                            this.errors.insert(context.clone(), message);
-                            this.pending_contexts.remove(&context);
-                            this.loading = !this.pending_contexts.is_empty();
+                    if let Some(pods) = maybe_pods {
+                        if is_node {
+                            this.cached_node_alloc = Self::compute_node_alloc(&pods);
+                        } else if is_workload {
+                            this.cached_workload_pods = pods;
                         }
                     }
+                    this.items_by_uid.clear();
+                    for mut it in items {
+                        this.apply_cached_metric(&mut it);
+                        this.items_by_uid.insert(it.uid.clone(), it);
+                    }
+                    this.errors = errors;
+                    this.loading = loading;
+                    this.selected_uids.retain(|u| this.items_by_uid.contains_key(u));
+                    this.rebuild_filtered();
                     cx.notify();
                 });
                 if res.is_err() {
@@ -317,39 +535,35 @@ impl ResourceListView {
             }
         }));
 
-        if is_pod || is_node {
-            let (mtx, mrx) = async_channel::bounded(2);
+        if is_pod || is_node || is_workload {
+            let pool_m = self.pool.clone();
+            let ctxs_m = self.contexts.clone();
+            let (mtx, mrx) = async_channel::bounded(4);
             let m_handle = runtime::spawn(async move {
-                let pod_spec = find_spec_by_path("v1/Pod", &[]);
+                let store = pool_m.store().clone();
+                let mut first = true;
                 loop {
+                    let max_age = if first && !force_resync {
+                        std::time::Duration::from_secs(10)
+                    } else {
+                        std::time::Duration::from_secs(0)
+                    };
+                    first = false;
                     let mut all = HashMap::new();
-                    let mut node_alloc: HashMap<(String, String), (usize, f64, u64)> = HashMap::new();
                     for c in &ctxs_m {
-                        if is_pod {
-                            let m = fetch_pod_metrics(&pool_m, c, None).await;
+                        if is_node {
+                            let m = store.fetch_node_metrics_cached(&pool_m, c, max_age).await;
                             for (k, v) in m {
                                 all.insert((c.clone(), k), (v.cpu_m, v.mem_bytes));
                             }
                         } else {
-                            let m = fetch_node_metrics(&pool_m, c).await;
+                            let m = store.fetch_pod_metrics_cached(&pool_m, c, max_age).await;
                             for (k, v) in m {
                                 all.insert((c.clone(), k), (v.cpu_m, v.mem_bytes));
                             }
-                            if let Some(ref ps) = pod_spec {
-                                if let Ok(pods) = fetch_resource_list(&pool_m, c, &[], ps).await {
-                                    for p in pods {
-                                        if let Some(nn) = p.raw.pointer("/spec/nodeName").and_then(|v| v.as_str()) {
-                                            let entry = node_alloc.entry((c.clone(), nn.to_string())).or_insert((0, 0.0, 0));
-                                            entry.0 += 1;
-                                            entry.1 += p.cpu_req_m.unwrap_or(0.0);
-                                            entry.2 += p.mem_req_bytes.unwrap_or(0);
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
-                    if mtx.send((all, node_alloc)).await.is_err() {
+                    if mtx.send(all).await.is_err() {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -357,21 +571,14 @@ impl ResourceListView {
             });
             self.abort_handles.push(m_handle.abort_handle());
             self._metrics_task = Some(cx.spawn(async move |this, cx| {
-                while let Ok((metrics, node_alloc)) = mrx.recv().await {
+                while let Ok(metrics) = mrx.recv().await {
                     let ok = this.update(cx, |this, cx| {
                         this.cached_metrics = metrics;
-                        if is_node {
-                            this.cached_node_alloc = node_alloc;
-                        }
-                        for item in this.items_by_uid.values_mut() {
-                            let key = Self::metric_key(item);
-                            if let Some(&(cpu, mem)) = this.cached_metrics.get(&key) {
-                                item.apply_metrics(Some(cpu), Some(mem));
-                            }
-                            if item.kind == "Node" {
-                                if let Some(&(pods, cpu_req, mem_req)) = this.cached_node_alloc.get(&key) {
-                                    item.apply_node_allocation(pods, cpu_req, mem_req);
-                                }
+                        let uids: Vec<String> = this.items_by_uid.keys().cloned().collect();
+                        for uid in uids {
+                            if let Some(mut item) = this.items_by_uid.remove(&uid) {
+                                this.apply_cached_metric(&mut item);
+                                this.items_by_uid.insert(uid, item);
                             }
                         }
                         this.rebuild_filtered();
@@ -382,8 +589,6 @@ impl ResourceListView {
                     }
                 }
             }));
-        } else {
-            self._metrics_task = None;
         }
     }
 
@@ -531,15 +736,27 @@ impl ResourceListView {
                 oa(ListAction::NamespacesChanged(nss), w, cx);
             });
         }
+        if let Some(widths) = self.pending_col_widths_emit.take() {
+            let oa = on_action.clone();
+            let path = self.spec.path.clone();
+            window.defer(cx, move |w, cx| {
+                oa(ListAction::ColumnWidthsChanged { path, widths }, w, cx);
+            });
+        }
 
         // Auto-hide Namespace column when single namespace selected
         let hide_ns_col = self.spec.namespaced && self.namespaces.len() == 1;
         let all_cols = self.spec.columns();
-        let visible_cols: Vec<(usize, _)> = all_cols
+        let visible_cols: Vec<(usize, _, f32)> = all_cols
             .into_iter()
             .enumerate()
             .filter(|(_, c)| !(hide_ns_col && c.title == "Namespace"))
+            .map(|(idx, c)| {
+                let w = self.effective_col_width(c.title, c.width);
+                (idx, c, w)
+            })
             .collect();
+        let ctx_col_w = self.effective_col_width("Context", 140.0);
 
         let count = self.filtered_uids.len();
         let total = self.items_by_uid.len();
@@ -571,26 +788,30 @@ impl ResourceListView {
         let oa_key = on_action.clone();
 
         // Compact top toolbar: [NamespacePicker] [Filter... ?] [● 1 Node] ... [Delete] [Sliders | Theme | PortForwards]
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .h(px(44.0))
-            .px(px(12.0))
-            .flex_shrink_0()
+        let toolbar = window_header_bar(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(48.0))
+                .px(px(10.0))
+                .flex_shrink_0(),
+        )
             .when(self.spec.namespaced, |el| el.child(self.ns_picker.clone()))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .w(px(236.0))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(theme.bg_subtle)
-                    .border_1()
-                    .border_color(theme.border_default)
+                no_window_drag(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .w(px(240.0))
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(4.0))
+                        .bg(theme.bg_default)
+                        .border_1()
+                        .border_color(theme.border_default),
+                )
                     .child(div().flex_1().min_w_0().child(self.filter_input.clone()))
                     .when(!self.filter_query.is_empty(), |el| {
                         el.child(
@@ -603,47 +824,81 @@ impl ResourceListView {
                                     this.rebuild_filtered();
                                     cx.notify();
                                 }))
-                                .child(icon_svg("icons/x.svg", 11.0, theme.icon_muted)),
+                                .child(icon_svg("icons/x.svg", 13.0, theme.icon_muted)),
                         )
                     })
                     .when(self.filter_query.is_empty(), |el| {
                         el.child(
                             div()
-                                .size(px(14.0))
+                                .size(px(16.0))
                                 .rounded_full()
                                 .border_1()
                                 .border_color(theme.border_strong)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(9.0))
+                                .text_size(px(10.0))
                                 .text_color(theme.text_subtle)
                                 .child("?"),
                         )
                     }),
             )
             .child(
-                div()
-                    .id("list-status-reconnect")
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .hover(|s| s.bg(theme.bg_hover))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.restart_watch(cx)))
-                    .child(status_dot(dot_sev, 6.5, theme))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme.text_muted)
-                            .whitespace_nowrap()
-                            .child(status_label),
-                    ),
+                no_window_drag(
+                    div()
+                        .id("list-status-reconnect")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.force_resync_watch(cx)))
+                        .child(status_dot(dot_sev, 7.5, theme))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(theme.text_default)
+                                .whitespace_nowrap()
+                                .child(status_label),
+                        ),
+                ),
             )
             .child(div().flex_1())
+            .when(sel_count == 2, |el| {
+                let oa_cmp = on_action.clone();
+                let sp = self.spec.clone();
+                let picked: Vec<CompareTarget> = self
+                    .filtered_uids
+                    .iter()
+                    .filter(|u| self.selected_uids.contains(*u))
+                    .filter_map(|u| self.items_by_uid.get(u))
+                    .take(2)
+                    .map(|item| CompareTarget {
+                        context: item.context.clone(),
+                        namespace: item.namespace.clone(),
+                        name: item.name.clone(),
+                        spec: sp.clone(),
+                    })
+                    .collect();
+                if picked.len() == 2 {
+                    let l = picked[0].clone();
+                    let r = picked[1].clone();
+                    el.child(
+                        btn_outline("list-compare", "Compare", theme)
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .text_size(px(12.5))
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                oa_cmp(ListAction::Compare(l.clone(), r.clone()), w, cx);
+                            })),
+                    )
+                } else {
+                    el
+                }
+            })
             .when(sel_count >= 1 && !self.spec.is_helm_virtual, |el| {
                 let oa_del = on_action.clone();
                 let sp = self.spec.clone();
@@ -666,7 +921,9 @@ impl ResourceListView {
                 if !targets.is_empty() {
                     el.child(
                         btn_danger("list-bulk-del", del_label, theme)
-                            .h(px(26.0))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .text_size(px(12.5))
                             .on_click(cx.listener(move |_, _, w, cx| {
                                 oa_del(ListAction::Delete(targets.clone()), w, cx);
                             })),
@@ -685,7 +942,7 @@ impl ResourceListView {
                             .size(px(28.0))
                             .p_0()
                             .on_click(cx.listener(move |_, _, w, cx| oa_set(ListAction::OpenSettings, w, cx)))
-                            .child(icon_svg("icons/sliders.svg", 14.0, theme.icon_muted)),
+                            .child(icon_svg("icons/sliders.svg", 16.0, theme.icon_muted)),
                     )
                     .child(
                         btn_ghost("list-tb-theme", theme)
@@ -694,7 +951,7 @@ impl ResourceListView {
                             .on_click(cx.listener(move |_, _, w, cx| oa_theme(ListAction::CycleTheme, w, cx)))
                             .child(icon_svg(
                                 if theme.is_dark { "icons/moon.svg" } else { "icons/sun.svg" },
-                                14.0,
+                                16.0,
                                 theme.icon_muted,
                             )),
                     )
@@ -705,47 +962,111 @@ impl ResourceListView {
                             .on_click(cx.listener(move |_, _, w, cx| oa_pf(ListAction::OpenPortForwardsModal, w, cx)))
                             .child(icon_svg(
                                 "icons/plug.svg",
-                                14.0,
+                                16.0,
                                 if active_pf_count > 0 { theme.success_icon } else { theme.icon_muted },
                             )),
                     ),
             );
 
-        let total_table_w: f32 = visible_cols.iter().map(|(_, c)| c.width).sum::<f32>()
-            + if multi_cluster { 140.0 } else { 0.0 }
+        let total_table_w: f32 = visible_cols.iter().map(|(_, _, w)| *w).sum::<f32>()
+            + if multi_cluster { ctx_col_w } else { 0.0 }
             + 24.0;
 
-        // Table Header (dark bg_default header with crisp bottom divider)
+        // Table Header (Aptakube `.table thead`: text-base 14px, font-normal, border-b border-default)
         let mut header_row = div()
             .flex()
             .items_center()
-            .h(px(32.0))
-            .px(px(12.0))
+            .h(px(36.0))
+            .px(px(10.0))
             .bg(theme.bg_default)
             .border_b_1()
             .border_color(theme.border_default)
             .flex_shrink_0()
-            .text_size(px(12.0))
+            .text_size(px(14.0))
             .font_weight(gpui::FontWeight::NORMAL)
             .text_color(theme.text_subtle);
 
         if multi_cluster {
-            header_row = header_row.child(div().w(px(140.0)).flex_shrink_0().pr(px(8.0)).child("Context"));
+            let is_drag_ctx = self.dragging_col.as_ref().map(|d| d.title == "Context").unwrap_or(false);
+            header_row = header_row.child(
+                div()
+                    .relative()
+                    .h_full()
+                    .w(px(ctx_col_w))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .pr(px(10.0))
+                    .child("Context")
+                    .child(
+                        div()
+                            .id("col-resize-context")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(px(0.0))
+                            .w(px(7.0))
+                            .flex()
+                            .justify_center()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.dragging_col = None;
+                                    this.col_widths.remove("Context");
+                                    this.pending_col_widths_emit = Some(this.col_widths.clone());
+                                    cx.notify();
+                                } else {
+                                    this.dragging_col = Some(DraggingCol {
+                                        title: "Context".to_string(),
+                                        start_x: f32::from(ev.position.x),
+                                        start_w: ctx_col_w,
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                if this.is_dragging_col() {
+                                    this.end_col_resize(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w(px(2.0))
+                                    .h_full()
+                                    .bg(if is_drag_ctx { theme.brand_500 } else { theme.transparent() })
+                                    .hover(|s| s.bg(theme.brand_500)),
+                            ),
+                    ),
+            );
         }
 
-        for (col_idx, col) in &visible_cols {
+        for (col_idx, col, col_w) in &visible_cols {
             let ci = *col_idx;
+            let cw = *col_w;
+            let col_title_str = col.title.to_string();
             let is_sorted = self.sort_col == ci;
+            let is_drag = self
+                .dragging_col
+                .as_ref()
+                .map(|d| d.title == col.title)
+                .unwrap_or(false);
             let arrow = if is_sorted {
                 if self.sort_asc { " ↑" } else { " ↓" }
             } else {
                 ""
             };
-            let mut cell = div()
+            let mut label_el = div()
                 .id(("list-col-hdr", ci))
-                .w(px(col.width))
-                .flex_shrink_0()
-                .pr(px(8.0))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .pr(px(10.0))
                 .cursor_pointer()
                 .hover(|s| s.text_color(theme.text_default))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -759,9 +1080,58 @@ impl ResourceListView {
                     cx.notify();
                 }));
             if col.right_align {
-                cell = cell.text_right();
+                label_el = label_el.justify_end();
             }
-            header_row = header_row.child(cell.child(format!("{}{arrow}", col.title)));
+
+            let cell = div()
+                .relative()
+                .h_full()
+                .w(px(cw))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(label_el.child(format!("{}{arrow}", col.title)))
+                .child(
+                    div()
+                        .id(("col-resize", ci))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(0.0))
+                        .w(px(7.0))
+                        .flex()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.dragging_col = None;
+                                this.col_widths.remove(&col_title_str);
+                                this.pending_col_widths_emit = Some(this.col_widths.clone());
+                                cx.notify();
+                            } else {
+                                this.dragging_col = Some(DraggingCol {
+                                    title: col_title_str.clone(),
+                                    start_x: f32::from(ev.position.x),
+                                    start_w: cw,
+                                });
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if this.is_dragging_col() {
+                                this.end_col_resize(cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h_full()
+                                .bg(if is_drag { theme.brand_500 } else { theme.transparent() })
+                                .hover(|s| s.bg(theme.brand_500)),
+                        ),
+                );
+            header_row = header_row.child(cell);
         }
 
         // Virtualized body
@@ -811,31 +1181,30 @@ impl ResourceListView {
                             .id(("res-row", row_idx))
                             .flex()
                             .items_center()
-                            .h(px(32.0))
-                            .px(px(11.0))
+                            .h(px(36.0))
+                            .px(px(10.0))
                             .bg(if is_selected {
-                                theme_copy.bg_selected
+                                theme_copy.brand_subtle
                             } else {
-                                theme_copy.transparent()
+                                theme_copy.bg_default
                             })
                             .when(is_selected, |el| {
-                                el.border_1()
-                                    .border_color(theme_copy.brand_500)
-                                    .rounded(px(3.0))
+                                el.border_2()
+                                    .border_color(theme_copy.border_focus)
                             })
                             .when(!is_selected, |el| {
                                 el.border_b_1()
                                     .border_color(if is_focused {
-                                        theme_copy.brand_500.opacity(0.6)
+                                        theme_copy.border_focus.opacity(0.7)
                                     } else {
-                                        theme_copy.border_subtle.opacity(0.6)
+                                        theme_copy.border_default
                                     })
                             })
                             .hover(|s| {
-                                if is_selected { s } else { s.bg(theme_copy.bg_hover) }
+                                if is_selected { s } else { s.bg(theme_copy.bg_muted) }
                             })
                             .cursor_default()
-                            .text_size(px(12.5))
+                            .text_size(px(14.0))
                             // Single click selects, Cmd toggles, Shift range-selects, double-click opens
                             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                                 this.row_menu = None;
@@ -895,17 +1264,17 @@ impl ResourceListView {
                         if multi_cluster {
                             row = row.child(
                                 div()
-                                    .w(px(140.0))
+                                    .w(px(ctx_col_w))
                                     .flex_shrink_0()
                                     .pr(px(8.0))
                                     .child(context_pill(&item.context, None, &theme_copy)),
                             );
                         }
 
-                        for (c_idx, col_def) in &vis_clone {
+                        for (c_idx, col_def, col_w) in &vis_clone {
                             let val = item.columns.get(*c_idx).map(|s| s.as_str()).unwrap_or("-");
                             let mut cell = div()
-                                .w(px(col_def.width))
+                                .w(px(*col_w))
                                 .flex_shrink_0()
                                 .pr(px(8.0))
                                 .overflow_hidden()
@@ -919,21 +1288,21 @@ impl ResourceListView {
                                 cell = cell.font_family(crate::theme::MONO_FONT).text_size(px(11.0));
                             }
 
-                            if *c_idx == 0 {
-                                // Clean name link (no status dot)
+                            if col_def.title == "Name" {
+                                // Aptakube GP link: blue brand_400 link on every row, underline on hover
                                 let oa_nm = oa_row.clone();
                                 let (cn, nsn, nn, spn) = (item.context.clone(), item.namespace.clone(), item.name.clone(), spec_clone.clone());
                                 cell = cell
                                     .flex()
                                     .items_center()
-                                    .text_color(if is_selected { theme_copy.brand_400 } else { theme_copy.text_default })
+                                    .text_color(theme_copy.brand_400)
                                     .child(
                                         div()
                                             .id(("res-name-link", row_idx))
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .cursor_pointer()
-                                            .hover(|s| s.underline().text_color(theme_copy.brand_400))
+                                            .hover(|s| s.underline())
                                             .on_click(cx.listener(move |_, ev: &gpui::ClickEvent, w, cx| {
                                                 cx.stop_propagation();
                                                 oa_nm(
@@ -951,48 +1320,185 @@ impl ResourceListView {
                                             }))
                                             .child(val.to_string()),
                                     );
-                            } else if spec_clone.kind == "Pod" && col_def.title == "Containers" {
-                                let mut dots = div().flex().items_center().gap(px(3.0));
-                                for cd in &item.containers {
-                                    dots = dots.child(status_dot(cd.state, 7.0, &theme_copy));
+                            } else if spec_clone.kind == "Pod" && col_def.title == "Node" && val != "-" {
+                                let oa_nd = oa_row.clone();
+                                let cn = item.context.clone();
+                                let node_name = val.to_string();
+                                cell = cell
+                                    .flex()
+                                    .items_center()
+                                    .text_color(theme_copy.brand_400)
+                                    .child(
+                                        div()
+                                            .id(("res-node-link", row_idx))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(move |_, ev: &gpui::ClickEvent, w, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(nspec) = find_spec_by_path("v1/Node", &[]) {
+                                                    oa_nd(
+                                                        ListAction::OpenDetail {
+                                                            context: cn.clone(),
+                                                            namespace: None,
+                                                            name: node_name.clone(),
+                                                            spec: nspec,
+                                                            subtab: DetailSubTab::Overview,
+                                                            new_tab: crate::theme::is_primary_modifier(&ev.modifiers()),
+                                                        },
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(val.to_string()),
+                                    );
+                            } else if col_def.title == "Ready" {
+                                let ready_col = if let Some((cur, target)) = parse_ratio(val) {
+                                    if target == 0 {
+                                        theme_copy.text_subtle
+                                    } else if cur >= target {
+                                        theme_copy.success_text
+                                    } else if cur > 0 {
+                                        theme_copy.warning_text
+                                    } else {
+                                        theme_copy.danger_text
+                                    }
+                                } else {
+                                    theme_copy.text_default
+                                };
+                                cell = cell.text_color(ready_col).child(val.to_string());
+                            } else if spec_clone.kind == "Pod" && col_def.title == "Restarts" {
+                                let r_col = if item.restarts >= 5 {
+                                    theme_copy.danger_text
+                                } else if item.restarts > 0 {
+                                    theme_copy.warning_text
+                                } else {
+                                    theme_copy.text_default
+                                };
+                                cell = cell.text_color(r_col).child(val.to_string());
+                            } else if spec_clone.kind == "Pod" && col_def.title == "Last Restart" {
+                                let lr_col = if val == "-" {
+                                    theme_copy.text_subtle
+                                } else {
+                                    theme_copy.warning_text
+                                };
+                                cell = cell.text_color(lr_col).child(val.to_string());
+                            } else if (spec_clone.kind == "Pod" || Self::is_workload_kind(&spec_clone.kind))
+                                && matches!(col_def.title, "CPU Usage" | "Memory Usage")
+                            {
+                                let is_cpu = col_def.title == "CPU Usage";
+                                cell = cell.pr(px(14.0)).child(render_workload_usage_cell(
+                                    is_cpu,
+                                    if is_cpu { item.cpu_usage_m } else { item.mem_usage_bytes.map(|b| b as f64) },
+                                    if is_cpu { item.cpu_req_m } else { item.mem_req_bytes.map(|b| b as f64) },
+                                    if is_cpu { item.cpu_lim_m } else { item.mem_lim_bytes.map(|b| b as f64) },
+                                    &theme_copy,
+                                ));
+                            } else if spec_clone.kind == "Node" && col_def.title == "Pods" {
+                                if let Some(pods_cnt) = item.node_pods_count {
+                                    let ds = item.node_ds_pods_count.unwrap_or(0);
+                                    cell = cell
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(3.0))
+                                        .child(div().text_color(theme_copy.text_default).child(pods_cnt.to_string()))
+                                        .when(ds > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme_copy.text_subtle)
+                                                    .child(format!("({ds} ds)")),
+                                            )
+                                        });
+                                } else {
+                                    cell = cell.text_color(theme_copy.text_subtle).child("–");
                                 }
-                                cell = cell.flex().items_center().gap(px(6.0)).child(dots).child(
-                                    div().text_size(px(11.5)).text_color(theme_copy.text_subtle).child(val.to_string()),
-                                );
                             } else if spec_clone.kind == "Node"
                                 && matches!(
                                     col_def.title,
                                     "CPU Usage" | "CPU Allocation" | "Memory Usage" | "Memory Allocation"
                                 )
                             {
-                                let (ratio, bar_color) = match col_def.title {
+                                let (value_el, ratio, req_ratio, bar_color) = match col_def.title {
                                     "CPU Usage" => {
                                         let r = match (item.cpu_usage_m, item.cpu_lim_m) {
                                             (Some(u), Some(c)) if c > 0.0 => (u / c) as f32,
                                             _ => 0.0,
                                         };
-                                        (r, theme_copy.dataviz_cpu)
+                                        let req_r = match (item.cpu_req_m, item.cpu_lim_m) {
+                                            (Some(rq), Some(c)) if c > 0.0 => Some((rq / c) as f32),
+                                            _ => None,
+                                        };
+                                        let col_c = if r > 0.95 {
+                                            theme_copy.danger_icon
+                                        } else if r > 0.90 {
+                                            theme_copy.warning_icon
+                                        } else {
+                                            theme_copy.dataviz_cpu
+                                        };
+                                        let v_el = match item.cpu_usage_m {
+                                            Some(u) => {
+                                                let (n, un) = format_cpu_parts(u);
+                                                render_unit_value(n, un, &theme_copy)
+                                            }
+                                            None => div().text_color(theme_copy.text_subtle).child("–"),
+                                        };
+                                        (v_el, r, req_r, col_c)
                                     }
                                     "CPU Allocation" => {
                                         let r = match (item.cpu_req_m, item.cpu_lim_m) {
                                             (Some(u), Some(c)) if c > 0.0 => (u / c) as f32,
                                             _ => 0.0,
                                         };
-                                        (r, theme_copy.text_muted)
+                                        let v_el = match (item.cpu_req_m, item.cpu_lim_m) {
+                                            (Some(u), Some(c)) if c > 0.0 => {
+                                                let pct = ((u / c) * 100.0).round().min(999.0) as i64;
+                                                render_unit_value(pct.to_string(), "%", &theme_copy)
+                                            }
+                                            _ => div().text_color(theme_copy.text_subtle).child("–"),
+                                        };
+                                        (v_el, r, None, theme_copy.text_muted)
                                     }
                                     "Memory Usage" => {
                                         let r = match (item.mem_usage_bytes, item.mem_lim_bytes) {
                                             (Some(u), Some(c)) if c > 0 => (u as f64 / c as f64) as f32,
                                             _ => 0.0,
                                         };
-                                        (r, theme_copy.dataviz_memory)
+                                        let req_r = match (item.mem_req_bytes, item.mem_lim_bytes) {
+                                            (Some(rq), Some(c)) if c > 0 => Some((rq as f64 / c as f64) as f32),
+                                            _ => None,
+                                        };
+                                        let col_c = if r > 0.95 {
+                                            theme_copy.danger_icon
+                                        } else if r > 0.90 {
+                                            theme_copy.warning_icon
+                                        } else {
+                                            theme_copy.dataviz_memory
+                                        };
+                                        let v_el = match item.mem_usage_bytes {
+                                            Some(b) => {
+                                                let (n, un) = format_bytes_parts(b);
+                                                render_unit_value(n, un, &theme_copy)
+                                            }
+                                            None => div().text_color(theme_copy.text_subtle).child("–"),
+                                        };
+                                        (v_el, r, req_r, col_c)
                                     }
                                     _ => {
                                         let r = match (item.mem_req_bytes, item.mem_lim_bytes) {
                                             (Some(u), Some(c)) if c > 0 => (u as f64 / c as f64) as f32,
                                             _ => 0.0,
                                         };
-                                        (r, theme_copy.text_muted)
+                                        let v_el = match (item.mem_req_bytes, item.mem_lim_bytes) {
+                                            (Some(u), Some(c)) if c > 0 => {
+                                                let pct = ((u as f64 / c as f64) * 100.0).round().min(999.0) as i64;
+                                                render_unit_value(pct.to_string(), "%", &theme_copy)
+                                            }
+                                            _ => div().text_color(theme_copy.text_subtle).child("–"),
+                                        };
+                                        (v_el, r, None, theme_copy.text_muted)
                                     }
                                 };
                                 let clamped = ratio.clamp(0.0, 1.0);
@@ -1000,33 +1506,41 @@ impl ResourceListView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .pr(px(16.0))
+                                    .pr(px(14.0))
+                                    .child(div().min_w(px(48.0)).flex_shrink_0().child(value_el))
                                     .child(
                                         div()
-                                            .w(px(44.0))
-                                            .flex_shrink_0()
-                                            .text_size(px(12.0))
-                                            .text_color(theme_copy.text_default)
-                                            .child(val.to_string()),
-                                    )
-                                    .child(
-                                        div()
+                                            .relative()
                                             .flex_1()
-                                            .h(px(7.0))
+                                            .h(px(8.0))
                                             .rounded(px(2.0))
                                             .bg(theme_copy.bg_muted)
-                                            .overflow_hidden()
                                             .child(
                                                 div()
                                                     .h_full()
                                                     .rounded(px(2.0))
                                                     .bg(bar_color)
                                                     .w(gpui::relative(clamped)),
-                                            ),
+                                            )
+                                            .when_some(req_ratio.filter(|&rr| rr > 0.0 && rr <= 1.0), |el, rr| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-1.5))
+                                                        .bottom(px(-1.5))
+                                                        .left(gpui::relative(rr.clamp(0.0, 1.0)))
+                                                        .w(px(1.5))
+                                                        .bg(theme_copy.icon_muted),
+                                                )
+                                            }),
                                     );
-                            } else if col_def.title == "Status" || (spec_clone.kind == "Event" && col_def.title == "Type") {
+                            } else if col_def.title == "Status"
+                                || (spec_clone.kind == "Event" && matches!(col_def.title, "Type" | "Reason") && item.severity == StatusSeverity::Warning)
+                            {
                                 let (_, _, status_color, _) = theme_copy.severity_colors(item.severity);
                                 cell = cell.text_color(status_color).child(val.to_string());
+                            } else if val == "-" {
+                                cell = cell.text_color(theme_copy.text_subtle).child("-");
                             } else {
                                 cell = cell.text_color(theme_copy.text_default).child(val.to_string());
                             }
@@ -1160,14 +1674,63 @@ impl ResourceListView {
             Some(pop)
         });
 
+        let h_bounds = self.hscroll.bounds();
+        let h_view_w = if f32::from(h_bounds.size.width) > 0.0 {
+            f32::from(h_bounds.size.width)
+        } else {
+            (f32::from(vp.width) - sidebar_width).max(320.0)
+        };
+        let h_max_x = if f32::from(h_bounds.size.width) > 0.0 {
+            f32::from(self.hscroll.max_offset().x)
+        } else {
+            (total_table_w - h_view_w).max(0.0)
+        };
+        let h_cur_x = (-f32::from(self.hscroll.offset().x)).clamp(0.0, h_max_x.max(0.0));
+        let show_hbar = h_max_x > 1.0;
+        let h_total_w = (h_view_w + h_max_x).max(1.0);
+        let h_thumb_frac = (h_view_w / h_total_w).clamp(0.12, 1.0);
+        let h_left_frac = if h_max_x > 0.0 {
+            (h_cur_x / h_max_x).clamp(0.0, 1.0) * (1.0 - h_thumb_frac)
+        } else {
+            0.0
+        };
+        let h_wheel = self.hscroll.clone();
+        let h_bar = self.hscroll.clone();
+
         div()
             .id("res-list-root")
             .relative()
             .flex()
             .flex_col()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .bg(theme.bg_default)
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_scroll_x, max_x, track_w)) = this.hscroll_drag {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.hscroll_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    let dx = f32::from(ev.position.x) - start_x;
+                    let new_x = (start_scroll_x + dx * ((track_w + max_x) / track_w.max(1.0)))
+                        .clamp(0.0, max_x);
+                    this.hscroll.set_offset(point(px(-new_x), px(0.0)));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.hscroll_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.hscroll_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(move |this, ev, w, cx| {
                 this.handle_table_key(ev, w, &oa_key, cx);
             }))
@@ -1187,14 +1750,35 @@ impl ResourceListView {
             .child(
                 div()
                     .id("res-table-hscroll")
+                    .flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .max_w_full()
+                    .min_w_0()
                     .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.hscroll)
+                    .on_scroll(cx.listener(move |_, ev: &gpui::ScrollEvent, window, cx| {
+                        if ev.modifiers.shift {
+                            let delta = ev.delta.pixel_delta(window.line_height());
+                            if delta.x == px(0.0) && delta.y != px(0.0) {
+                                let max_ox = f32::from(h_wheel.max_offset().x);
+                                if max_ox > 0.5 {
+                                    let cur = f32::from(h_wheel.offset().x);
+                                    let next = (cur + f32::from(delta.y)).clamp(-max_ox, 0.0);
+                                    h_wheel.set_offset(point(px(next), px(0.0)));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .h_full()
                             .w_full()
                             .min_w(px(total_table_w))
@@ -1202,8 +1786,201 @@ impl ResourceListView {
                             .child(body_el),
                     ),
             )
+            .when(show_hbar, |el| {
+                let is_dragging = self.hscroll_drag.is_some();
+                el.child(
+                    div()
+                        .id("res-table-hbar")
+                        .w_full()
+                        .h(px(12.0))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            let b = h_bar.bounds();
+                            let tw = f32::from(b.size.width).max(1.0);
+                            let mx = f32::from(h_bar.max_offset().x).max(0.0);
+                            if mx <= 0.5 {
+                                return;
+                            }
+                            let click_x = f32::from(ev.position.x);
+                            let rel = ((click_x - f32::from(b.origin.x)) / tw).clamp(0.0, 1.0);
+                            let cur = (-f32::from(h_bar.offset().x)).clamp(0.0, mx);
+                            let tf = (tw / (tw + mx)).clamp(0.12, 1.0);
+                            let lf = (cur / mx) * (1.0 - tf);
+                            let target_scroll_x = if rel >= lf && rel <= lf + tf {
+                                cur
+                            } else {
+                                let centered = ((rel - tf * 0.5) / (1.0 - tf).max(0.001)).clamp(0.0, 1.0);
+                                let nx = centered * mx;
+                                h_bar.set_offset(point(px(-nx), px(0.0)));
+                                nx
+                            };
+                            this.hscroll_drag = Some((click_x, target_scroll_x, mx, tw));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(theme.bg_muted.opacity(0.45))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(gpui::relative(h_left_frac))
+                                        .w(gpui::relative(h_thumb_frac))
+                                        .rounded_full()
+                                        .bg(if is_dragging {
+                                            theme.icon_default
+                                        } else {
+                                            theme.border_strong
+                                        }),
+                                ),
+                        ),
+                )
+            })
             .when_some(menu_el, |el, m| el.child(m))
     }
+}
+
+/// Renders Aptakube's `a_` + `Ng` CPU/Memory Usage cell:
+/// - No live metrics -> `–`
+/// - Metrics present, no requests and no limits -> two-tone value only (no bar)
+/// - Metrics present + requests or limits -> two-tone value + progress bar + request tick +
+///   hatched right 20% region when limit is unset.
+fn render_workload_usage_cell(
+    is_cpu: bool,
+    usage: Option<f64>,
+    requests: Option<f64>,
+    limits: Option<f64>,
+    theme: &ThemePalette,
+) -> gpui::Div {
+    let Some(u) = usage else {
+        return div().text_color(theme.text_subtle).child("–");
+    };
+    let (num, unit) = if is_cpu {
+        format_cpu_parts(u)
+    } else {
+        format_bytes_parts(u.max(0.0) as u64)
+    };
+    let val_el = render_unit_value(num, unit, theme);
+    let has_req = requests.filter(|&r| r > 0.0).is_some();
+    let has_lim = limits.filter(|&l| l > 0.0).is_some();
+    if !has_req && !has_lim {
+        return div().flex().items_center().child(val_el);
+    }
+
+    let req_v = requests.filter(|&r| r > 0.0);
+    let lim_v = limits.filter(|&l| l > 0.0);
+    let scale = lim_v.unwrap_or_else(|| (u.max(req_v.unwrap_or(0.0)) / 0.8).max(1.0));
+    let used_ratio = ((u / scale) as f32).clamp(0.0, 1.0);
+    let req_ratio = req_v.map(|r| ((r / scale) as f32).clamp(0.0, 1.0));
+
+    let bar_color = if let Some(lim) = lim_v {
+        let pct = u / lim;
+        if pct > 0.95 {
+            theme.danger_icon
+        } else if pct > 0.90 {
+            theme.warning_icon
+        } else if is_cpu {
+            theme.dataviz_cpu
+        } else {
+            theme.dataviz_memory
+        }
+    } else if is_cpu {
+        theme.dataviz_cpu
+    } else {
+        theme.dataviz_memory
+    };
+
+    let mut track = div()
+        .relative()
+        .flex_1()
+        .h(px(8.0))
+        .rounded(px(2.0))
+        .bg(theme.bg_muted)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .rounded_l(px(2.0))
+                .when(used_ratio >= 0.99, |el| el.rounded(px(2.0)))
+                .when(u > 0.0, |el| el.min_w(px(2.0)))
+                .bg(bar_color)
+                .w(gpui::relative(used_ratio)),
+        );
+
+    // Aptakube's right-20% hatched region when no limit is set (`!e.limit`)
+    if lim_v.is_none() {
+        let mut hatch = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(gpui::relative(0.20))
+            .flex()
+            .items_stretch()
+            .justify_between()
+            .px(px(1.0));
+        for _ in 0..4 {
+            hatch = hatch.child(div().w(px(1.5)).h_full().bg(theme.bg_default));
+        }
+        track = track.child(hatch);
+    }
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .child(div().min_w(px(46.0)).flex_shrink_0().child(val_el))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .h(px(8.0))
+                .child(track)
+                .when_some(req_ratio.filter(|&rr| rr > 0.0 && rr <= 1.0), |el, rr| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(-1.5))
+                            .bottom(px(-1.5))
+                            .left(gpui::relative(rr))
+                            .w(px(1.5))
+                            .bg(theme.icon_muted),
+                    )
+                }),
+        )
+}
+
+fn render_unit_value(num: String, unit: &'static str, theme: &ThemePalette) -> gpui::Div {
+    div()
+        .flex()
+        .items_baseline()
+        .child(
+            div()
+                .text_size(px(13.5))
+                .text_color(theme.text_default)
+                .child(num),
+        )
+        .when(!unit.is_empty(), |el| {
+            el.child(
+                div()
+                    .pl(px(1.5))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_subtle)
+                    .child(unit),
+            )
+        })
 }
 
 fn ctx_menu_row(
@@ -1245,7 +2022,7 @@ fn compare_resource_items(
     use std::cmp::Ordering;
     let ord = match col_title {
         // Newer created_at = smaller Age
-        "Age" => ib.created_at.cmp(&ia.created_at),
+        "Age" | "Last Seen" => ib.created_at.cmp(&ia.created_at),
         "Restarts" => ia.restarts.cmp(&ib.restarts),
         "CPU" | "CPU Usage" => {
             let a = ia.cpu_usage_m.or(ia.cpu_lim_m).unwrap_or(-1.0);
@@ -1268,7 +2045,7 @@ fn compare_resource_items(
             a.cmp(&b)
         }
         "Pods" => ia.node_pods_count.unwrap_or(0).cmp(&ib.node_pods_count.unwrap_or(0)),
-        "Ready" | "Containers" | "Completions" => {
+        "Ready" | "Containers" | "Completions" | "Succeeded" | "Failures" | "Healthy Pods" | "Min/Max Pods" => {
             let va = ia.columns.get(sort_col).map(|s| s.as_str()).unwrap_or("");
             let vb = ib.columns.get(sort_col).map(|s| s.as_str()).unwrap_or("");
             match (parse_ratio(va), parse_ratio(vb)) {
@@ -1276,7 +2053,7 @@ fn compare_resource_items(
                 _ => va.cmp(vb),
             }
         }
-        "Keys" | "Rev" | "Desired" | "Current" | "Available" | "Up-to-date" | "Active" | "Count" | "Replicas" => {
+        "Keys" | "Rev" | "Revision" | "Desired" | "Current" | "Available" | "Updated" | "Up-to-date" | "Active" | "Active Jobs" | "Count" | "Replicas" | "Ingress Rules" | "Egress Rules" | "Allowed Disruptions" | "Value" => {
             let va = ia.columns.get(sort_col).map(|s| s.as_str()).unwrap_or("");
             let vb = ib.columns.get(sort_col).map(|s| s.as_str()).unwrap_or("");
             match (va.parse::<i64>(), vb.parse::<i64>()) {
@@ -1328,12 +2105,12 @@ mod tests {
         p2.apply_metrics(Some(50.0), Some(1024 * 1024 * 1024));
 
         // Restarts: 2 < 10
-        assert_eq!(compare_resource_items(&p2, &p1, 3, "Restarts"), std::cmp::Ordering::Less);
+        assert_eq!(compare_resource_items(&p2, &p1, 6, "Restarts"), std::cmp::Ordering::Less);
         // Age: p2 is newer -> smaller Age than p1
-        assert_eq!(compare_resource_items(&p2, &p1, 8, "Age"), std::cmp::Ordering::Less);
-        // CPU: 50m < 250m
-        assert_eq!(compare_resource_items(&p2, &p1, 5, "CPU"), std::cmp::Ordering::Less);
-        // Memory: 200Mi < 1Gi
-        assert_eq!(compare_resource_items(&p1, &p2, 6, "Memory"), std::cmp::Ordering::Less);
+        assert_eq!(compare_resource_items(&p2, &p1, 12, "Age"), std::cmp::Ordering::Less);
+        // CPU Usage: 50m < 250m
+        assert_eq!(compare_resource_items(&p2, &p1, 4, "CPU Usage"), std::cmp::Ordering::Less);
+        // Memory Usage: 200Mi < 1Gi
+        assert_eq!(compare_resource_items(&p1, &p2, 5, "Memory Usage"), std::cmp::Ordering::Less);
     }
 }

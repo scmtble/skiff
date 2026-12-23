@@ -1,7 +1,11 @@
-use crate::k8s::resources::{CrdSpec, builtin_nav_groups};
-use crate::preferences::Preferences;
+use crate::k8s::contexts::KubeContextInfo;
+use crate::k8s::portforward::PortForwardEntry;
+use crate::k8s::resources::{CrdSpec, nav_groups_with_crds};
+use crate::preferences::{Preferences, SavedPortForward};
 use crate::theme::{ThemePalette, hash_context_index};
-use crate::ui::components::{btn_ghost, context_pill, icon_svg, key_hint};
+use crate::ui::components::{
+    btn_ghost, context_pill, icon_svg, key_hint, no_window_drag, window_header_bar,
+};
 use crate::ui::text_input::TextInput;
 use crate::views::types::TabContent;
 use gpui::{Context, Entity, MouseButton, deferred, div, prelude::*, px};
@@ -13,6 +17,7 @@ pub enum SidebarAction {
     GoForward,
     NavigateNav(String),
     OpenNavInNewTab(String),
+    ToggleFavorite(String),
     ToggleGroup(String),
     RefreshCrds,
     OpenCommandPalette,
@@ -24,6 +29,10 @@ pub enum SidebarAction {
     SelectTab(usize),
     CloseTab(usize),
     DuplicateTab,
+    OpenPortForwards,
+    OpenPortForwardUrl(u16),
+    StopPortForward(String),
+    StartSavedPortForward(SavedPortForward),
 }
 
 pub struct SidebarState {
@@ -39,9 +48,11 @@ pub struct SidebarState {
 impl SidebarState {
     pub fn new(theme: ThemePalette, cx: &mut Context<crate::views::app::SkiffApp>) -> Self {
         let mut expanded_groups = HashSet::new();
+        expanded_groups.insert("Port Forwards".to_string());
         expanded_groups.insert("Favorites".to_string());
         expanded_groups.insert("Overview".to_string());
         expanded_groups.insert("Cluster".to_string());
+        expanded_groups.insert("GitOps".to_string());
         expanded_groups.insert("Workloads".to_string());
         let crd_filter_input = cx.new(|cx| {
             let mut input = TextInput::new("Filter CRDs...", theme, cx);
@@ -49,10 +60,10 @@ impl SidebarState {
             input
         });
         Self {
-            width_px: 214.0,
+            width_px: 192.0,
             dragging_resize: false,
             drag_start_x: 0.0,
-            drag_start_w: 214.0,
+            drag_start_w: 192.0,
             expanded_groups,
             context_dropdown_open: false,
             crd_filter_input,
@@ -79,12 +90,64 @@ fn split_crd_domain(group: &str) -> (String, Option<String>) {
     }
 }
 
+/// Format active context switcher title matching Aptakube's `Lu(...)`.
+fn format_context_switcher_title(
+    active_contexts: &[String],
+    all_contexts: &[KubeContextInfo],
+    prefs: &Preferences,
+) -> String {
+    match active_contexts.len() {
+        0 => "No context".to_string(),
+        1 => {
+            let name = &active_contexts[0];
+            if let Some(info) = all_contexts.iter().find(|c| &c.name == name) {
+                let alias = prefs.contexts.get(name).and_then(|p| p.alias.as_deref());
+                info.display_title(alias)
+            } else {
+                name.clone()
+            }
+        }
+        n => {
+            let active_set: HashSet<&str> = active_contexts.iter().map(String::as_str).collect();
+            if let Some(ws) = prefs.workspaces.iter().find(|w| {
+                w.contexts.len() == active_set.len()
+                    && w.contexts.iter().all(|c| active_set.contains(c.as_str()))
+            }) {
+                if !ws.name.trim().is_empty() {
+                    return ws.name.trim().to_string();
+                }
+            }
+            // Check shared tags across all active contexts
+            if let Some(first_tags) = prefs.contexts.get(&active_contexts[0]).map(|p| &p.tags) {
+                let common: Vec<&str> = first_tags
+                    .iter()
+                    .filter(|t| {
+                        active_contexts.iter().all(|c| {
+                            prefs
+                                .contexts
+                                .get(c)
+                                .map(|p| p.tags.iter().any(|x| x == *t))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if !common.is_empty() {
+                    return common.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
+                }
+            }
+            format!("{n} contexts")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_explorer_shell(
     sidebar: &SidebarState,
     active_contexts: &[String],
-    all_context_names: &[String],
+    all_contexts: &[KubeContextInfo],
     crds: &[CrdSpec],
+    port_forwards: &[PortForwardEntry],
     prefs: &Preferences,
     tabs: &[TabContent],
     active_tab_idx: usize,
@@ -107,11 +170,7 @@ pub fn render_explorer_shell(
     let oa_create = on_action.clone();
     let oa_ref_crds = on_action.clone();
 
-    let ctx_label = match active_contexts.len() {
-        0 => "No context".to_string(),
-        1 => active_contexts[0].clone(),
-        n => format!("{n} clusters"),
-    };
+    let ctx_label = format_context_switcher_title(active_contexts, all_contexts, prefs);
 
     let mut side = div()
         .w(px(sidebar.width_px))
@@ -126,78 +185,97 @@ pub fn render_explorer_shell(
 
     // Row 1: Traffic lights clearance + Back / Forward arrows (← →)
     side = side.child(
-        div()
-            .h(px(36.0))
-            .flex()
-            .items_center()
-            .justify_end()
-            .pr(px(10.0))
-            .pt(px(2.0))
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .child(
+        window_header_bar(
+            div()
+                .h(px(32.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr(px(8.0))
+                .pt(px(2.0))
+                .gap(px(2.0))
+                .flex_shrink_0(),
+        )
+        .child(
+            no_window_drag(
                 div()
                     .id("sb-back-btn")
                     .size(px(24.0))
-                    .rounded(px(5.0))
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(can_go_back, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(theme.bg_hover))
+                            .hover(|s| s.bg(theme.bg_muted))
                             .on_click(cx.listener(move |_, _, w, cx| oa_back(SidebarAction::GoBack, w, cx)))
                     })
                     .child(icon_svg(
                         "icons/arrow-left.svg",
-                        14.0,
+                        16.0,
                         if can_go_back { theme.icon_default } else { theme.text_disabled },
                     )),
-            )
-            .child(
+            ),
+        )
+        .child(
+            no_window_drag(
                 div()
                     .id("sb-fwd-btn")
                     .size(px(24.0))
-                    .rounded(px(5.0))
+                    .rounded(px(4.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(can_go_forward, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(theme.bg_hover))
+                            .hover(|s| s.bg(theme.bg_muted))
                             .on_click(cx.listener(move |_, _, w, cx| oa_fwd(SidebarAction::GoForward, w, cx)))
                     })
                     .child(icon_svg(
                         "icons/arrow-right.svg",
-                        14.0,
+                        16.0,
                         if can_go_forward { theme.icon_default } else { theme.text_disabled },
                     )),
             ),
+        ),
     );
 
-    // Row 2: Active Context Switcher with circular Kubernetes icon + floating dropdown
+    // Row 2: Active Context Switcher with provider icon + floating dropdown
     let first_ctx = active_contexts.first().cloned().unwrap_or_default();
-    let c_idx = prefs
-        .contexts
-        .get(&first_ctx)
-        .and_then(|p| p.color)
-        .unwrap_or_else(|| hash_context_index(&first_ctx));
-    let (c_bg, c_border, c_text) = theme.cluster_color(c_idx);
+    let first_info = all_contexts.iter().find(|c| c.name == first_ctx);
+    let custom_c_idx = prefs.contexts.get(&first_ctx).and_then(|p| p.color);
+    let (c_bg, c_border, c_text, ctx_icon) = if active_contexts.len() == 1 {
+        let icon = first_info
+            .map(|i| i.provider.icon_path())
+            .unwrap_or("icons/kubernetes.svg");
+        if let Some(ci) = custom_c_idx {
+            let (bg, bdr, fg) = theme.cluster_color(ci);
+            (bg, bdr, fg, icon)
+        } else {
+            let fg = first_info
+                .map(|i| theme.provider_color(i.provider))
+                .unwrap_or(theme.brand_400);
+            (theme.bg_muted, theme.border_subtle, fg, icon)
+        }
+    } else {
+        let (bg, bdr, fg) = theme.cluster_color(hash_context_index(&first_ctx));
+        (bg, bdr, fg, "icons/layers.svg")
+    };
 
     side = side.child(
         div()
             .relative()
-            .px(px(10.0))
-            .pb(px(10.0))
+            .px(px(8.0))
+            .pb(px(6.0))
             .flex_shrink_0()
             .child(
                 div()
                     .id("sb-ctx-btn")
                     .flex()
                     .items_center()
-                    .gap(px(9.0))
-                    .h(px(38.0))
-                    .px(px(9.0))
+                    .gap(px(8.0))
+                    .h(px(34.0))
+                    .px(px(8.0))
                     .rounded(px(8.0))
                     .bg(theme.bg_default)
                     .border_1()
@@ -223,15 +301,15 @@ pub fn render_explorer_shell(
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
-                            .child(icon_svg("icons/kubernetes.svg", 13.0, c_text)),
+                            .child(icon_svg(ctx_icon, 13.0, c_text)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.0))
+                            .text_size(px(13.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_strong)
+                            .text_color(theme.text_default)
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
@@ -240,14 +318,15 @@ pub fn render_explorer_shell(
             )
             .when(sidebar.context_dropdown_open, |el| {
                 let mut list = div()
-                    .id("sb-ctx-list")
-                    .max_h(px(280.0))
-                    .overflow_y_scroll()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(2.0));
 
-                for (i, cn) in all_context_names.iter().enumerate() {
+                for (i, ci) in all_contexts.iter().enumerate() {
+                    let cn = &ci.name;
+                    let alias = prefs.contexts.get(cn).and_then(|p| p.alias.as_deref());
+                    let label = ci.display_title(alias);
                     let is_on = active_contexts.contains(cn);
                     let c_toggle = cn.clone();
                     let c_only = cn.clone();
@@ -288,13 +367,14 @@ pub fn render_explorer_shell(
                                             .flex_shrink_0()
                                             .when(is_on, |e| e.child(icon_svg("icons/check.svg", 9.0, theme.text_on_color))),
                                     )
+                                    .child(icon_svg(ci.provider.icon_path(), 12.0, theme.provider_color(ci.provider)))
                                     .child(
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(if is_on { theme.text_strong } else { theme.text_muted })
                                             .overflow_hidden()
                                             .text_ellipsis()
-                                            .child(cn.clone()),
+                                            .child(label),
                                     ),
                             )
                             .when(is_on && active_contexts.len() > 1, |e| {
@@ -335,7 +415,13 @@ pub fn render_explorer_shell(
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(list)
+                    .child(
+                        div()
+                            .id("sb-ctx-list")
+                            .max_h(px(280.0))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
                     .child(div().h(px(1.0)).my(px(4.0)).bg(theme.border_subtle));
 
                 if active_contexts.len() > 1 {
@@ -391,14 +477,14 @@ pub fn render_explorer_shell(
             }),
     );
 
-    // Row 3: Joined Search (⌘K) + Create (+) Bar
+    // Row 3: Joined Search (⌘K) + Create (+) Bar (Aptakube: h-7 mx-2 mb-2 rounded-md border border-default)
     side = side.child(
         div()
             .flex()
             .items_center()
-            .h(px(30.0))
-            .mx(px(10.0))
-            .mb(px(10.0))
+            .h(px(28.0))
+            .mx(px(8.0))
+            .mb(px(6.0))
             .overflow_hidden()
             .rounded(px(6.0))
             .border_1()
@@ -413,14 +499,14 @@ pub fn render_explorer_shell(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(9.0))
-                    .hover(|s| s.bg(theme.bg_hover))
+                    .px(px(7.0))
+                    .hover(|s| s.bg(theme.bg_muted).text_color(theme.text_default))
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _, w, cx| oa_cmd(SidebarAction::OpenCommandPalette, w, cx)))
                     .child(
-                        div().flex().items_center().gap(px(6.0))
-                            .child(icon_svg("icons/search.svg", 13.0, theme.icon_muted))
-                            .child(div().text_size(px(12.5)).text_color(theme.text_placeholder).child("Search")),
+                        div().flex().items_center().gap(px(5.0))
+                            .child(icon_svg("icons/search.svg", 14.0, theme.icon_muted))
+                            .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Search")),
                     )
                     .child(
                         div()
@@ -432,11 +518,11 @@ pub fn render_explorer_shell(
             .child(
                 div()
                     .id("sb-create-btn")
-                    .w(px(30.0))
+                    .w(px(28.0))
                     .h_full()
                     .border_l_1()
                     .border_color(theme.border_default)
-                    .hover(|s| s.bg(theme.bg_hover))
+                    .hover(|s| s.bg(theme.bg_muted))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -473,17 +559,200 @@ pub fn render_explorer_shell(
         );
     }
 
-    // Row 5: Scrollable Navigation Tree (stretches all the way to bottom Terminal bar)
+    // Row 5: Scrollable Navigation Tree (inner flex-col inside block overflow_y_scroll so Taffy never shrinks items)
     let mut nav = div()
-        .id("sidebar-nav-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .px(px(8.0))
+        .w_full()
+        .px(px(6.0))
         .pb(px(12.0))
         .flex()
-        .flex_col()
-        .gap(px(4.0));
+        .flex_col();
+
+    // Port Forwards section matching Aptakube's `Kw()`
+    let active_ctx_set: HashSet<&str> = active_contexts.iter().map(String::as_str).collect();
+    let running_ids: HashSet<&str> = port_forwards.iter().map(|p| p.id.as_str()).collect();
+    let saved_for_ctx: Vec<&SavedPortForward> = prefs
+        .saved_port_forwards
+        .iter()
+        .filter(|s| !running_ids.contains(s.id.as_str()) && active_ctx_set.contains(s.context.as_str()))
+        .collect();
+    if !port_forwards.is_empty() || !saved_for_ctx.is_empty() {
+        let pf_open = sidebar.expanded_groups.contains("Port Forwards");
+        let oa_pf_tog = on_action.clone();
+        let oa_pf_mgr = on_action.clone();
+        let plug_color = if !port_forwards.is_empty() {
+            theme.success_icon
+        } else {
+            theme.icon_muted
+        };
+        let mut pf_grp = div().flex().flex_col().child(
+            div()
+                .id("nav-grp-port-forwards")
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(6.0))
+                .py(px(5.5))
+                .rounded(px(5.0))
+                .hover(|s| s.bg(theme.bg_hover))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, w, cx| {
+                    oa_pf_tog(SidebarAction::ToggleGroup("Port Forwards".to_string()), w, cx);
+                }))
+                .child(icon_svg("icons/plug.svg", 13.5, plug_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.5))
+                        .text_color(theme.text_subtle)
+                        .child("Port Forwards"),
+                )
+                .child(icon_svg(
+                    if pf_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                    11.0,
+                    theme.icon_muted,
+                )),
+        );
+        if pf_open {
+            let mut pf_list = div()
+                .ml(px(13.0))
+                .mb(px(6.0))
+                .border_l_2()
+                .border_color(theme.border_default)
+                .flex()
+                .flex_col()
+                .gap(px(1.0));
+            for (idx, pf) in port_forwards.iter().enumerate() {
+                let port = pf.local_port;
+                let id_stop = pf.id.clone();
+                let oa_url = on_action.clone();
+                let oa_stop = on_action.clone();
+                pf_list = pf_list.child(
+                    div()
+                        .id(("sb-pf-run", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .pl(px(8.0))
+                        .pr(px(4.0))
+                        .py(px(4.0))
+                        .rounded_r(px(5.0))
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .child(div().size(px(6.0)).rounded_full().bg(theme.success_icon).flex_shrink_0())
+                        .child(
+                            div()
+                                .id(("sb-pf-open", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_url(SidebarAction::OpenPortForwardUrl(port), w, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_default)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(pf.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_subtle)
+                                        .child(format!(":{port}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("sb-pf-stop", idx))
+                                .p(px(3.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.danger_bg_subtle))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    cx.stop_propagation();
+                                    oa_stop(SidebarAction::StopPortForward(id_stop.clone()), w, cx);
+                                }))
+                                .child(icon_svg("icons/square.svg", 10.0, theme.danger_icon)),
+                        ),
+                );
+            }
+            for (idx, spf) in saved_for_ctx.iter().enumerate() {
+                let saved_clone = (*spf).clone();
+                let oa_start = on_action.clone();
+                pf_list = pf_list.child(
+                    div()
+                        .id(("sb-pf-saved", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .pl(px(8.0))
+                        .pr(px(4.0))
+                        .py(px(4.0))
+                        .rounded_r(px(5.0))
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .child(icon_svg("icons/plug.svg", 11.0, theme.icon_muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_subtle)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(spf.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(11.0))
+                                .text_color(theme.text_subtle)
+                                .child(format!(":{}", spf.local_port)),
+                        )
+                        .child(
+                            div()
+                                .id(("sb-pf-start", idx))
+                                .p(px(3.0))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(theme.bg_pressed))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    cx.stop_propagation();
+                                    oa_start(SidebarAction::StartSavedPortForward(saved_clone.clone()), w, cx);
+                                }))
+                                .child(icon_svg("icons/play.svg", 10.0, theme.icon_default)),
+                        ),
+                );
+            }
+            pf_list = pf_list.child(
+                div()
+                    .id("sb-pf-manage")
+                    .pl(px(8.0))
+                    .py(px(4.5))
+                    .rounded_r(px(5.0))
+                    .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_default))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_subtle)
+                    .on_click(cx.listener(move |_, _, w, cx| {
+                        oa_pf_mgr(SidebarAction::OpenPortForwards, w, cx);
+                    }))
+                    .child("Manage…"),
+            );
+            pf_grp = pf_grp.child(pf_list);
+        }
+        nav = nav.child(pf_grp);
+    }
 
     nav = nav.child(render_nav_group(
         "Overview",
@@ -499,7 +768,7 @@ pub fn render_explorer_shell(
         cx,
     ));
 
-    for g in builtin_nav_groups() {
+    for g in nav_groups_with_crds(crds) {
         let items = g.items.into_iter().map(|sp| (sp.path, sp.title)).collect();
         nav = nav.child(render_nav_group(
             g.label,
@@ -535,9 +804,9 @@ pub fn render_explorer_shell(
         let mut crd_section = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .mt(px(8.0))
-            .pt(px(10.0))
+            .gap(px(2.0))
+            .mt(px(6.0))
+            .pt(px(8.0))
             .border_t_1()
             .border_color(theme.border_subtle)
             .child(
@@ -555,7 +824,7 @@ pub fn render_explorer_shell(
                             .min_w_0()
                             .h(px(28.0))
                             .px(px(8.0))
-                            .rounded(px(6.0))
+                            .rounded(px(4.0))
                             .bg(theme.bg_default)
                             .border_1()
                             .border_color(theme.border_default)
@@ -597,10 +866,10 @@ pub fn render_explorer_shell(
                         .id(gpui::SharedString::from(format!("crd-root-{root_domain}")))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .px(px(6.0))
-                        .py(px(5.0))
-                        .rounded(px(5.0))
+                        .py(px(3.5))
+                        .rounded(px(4.0))
                         .hover(|s| s.bg(theme.bg_hover))
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, _, w, cx| {
@@ -609,7 +878,7 @@ pub fn render_explorer_shell(
                         .child(icon_svg("icons/puzzle.svg", 13.0, theme.brand_500))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(12.0))
                                 .text_color(theme.text_subtle)
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -646,10 +915,10 @@ pub fn render_explorer_shell(
                             root_children = root_children.child(
                                 div()
                                     .id(gpui::SharedString::from(format!("crd-sub-{root_domain}-{sub_name}")))
-                                    .pl(px(10.0))
+                                    .pl(px(9.0))
                                     .pr(px(6.0))
-                                    .py(px(4.0))
-                                    .rounded_r(px(5.0))
+                                    .py(px(3.0))
+                                    .rounded_r(px(4.0))
                                     .hover(|s| s.bg(theme.bg_hover))
                                     .cursor_pointer()
                                     .text_size(px(12.0))
@@ -690,7 +959,15 @@ pub fn render_explorer_shell(
         nav = nav.child(crd_section);
     }
 
-    side = side.child(nav);
+    side = side.child(
+        div()
+            .id("sidebar-nav-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(nav),
+    );
 
     // Draggable right resize handle
     side = side.child(
@@ -721,52 +998,56 @@ pub fn render_explorer_shell(
 
     if tabs.len() > 1 {
         let oa_dup = on_action.clone();
-        let mut tab_bar = div()
-            .flex()
-            .items_center()
-            .p(px(4.0))
-            .gap(px(4.0))
-            .bg(theme.bg_card)
-            .border_b_1()
-            .border_color(theme.border_default)
-            .flex_shrink_0()
-            .overflow_hidden();
+        let mut tab_bar = window_header_bar(
+            div()
+                .flex()
+                .items_center()
+                .p(px(4.0))
+                .gap(px(4.0))
+                .bg(theme.bg_card)
+                .border_b_1()
+                .border_color(theme.border_default)
+                .flex_shrink_0()
+                .overflow_hidden(),
+        );
 
         for (i, tab) in tabs.iter().enumerate() {
             let is_active = i == active_tab_idx;
             let oa_sel = on_action.clone();
             let oa_cls = on_action.clone();
             tab_bar = tab_bar.child(
-                div()
-                    .id(("exp-tab", i))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(if is_active { theme.bg_default } else { theme.transparent() })
-                    .border_1()
-                    .border_color(if is_active { theme.border_default } else { theme.transparent() })
-                    .hover(|s| if is_active { s } else { s.bg(theme.bg_hover) })
-                    .text_size(px(12.0))
-                    .text_color(if is_active { theme.text_strong } else { theme.text_subtle })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, w, cx| oa_sel(SidebarAction::SelectTab(i), w, cx)))
-                    .child(icon_svg(tab.icon(), 12.0, if is_active { theme.brand_400 } else { theme.icon_muted }))
-                    .child(div().max_w(px(160.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(tab.title()))
-                    .child(
-                        div()
-                            .id(("exp-tab-x", i))
-                            .p(px(2.0))
-                            .rounded(px(3.0))
-                            .hover(|s| s.bg(theme.bg_pressed))
-                            .on_click(cx.listener(move |_, _, w, cx| {
-                                cx.stop_propagation();
-                                oa_cls(SidebarAction::CloseTab(i), w, cx);
-                            }))
-                            .child(icon_svg("icons/x.svg", 10.0, theme.icon_muted)),
-                    ),
+                no_window_drag(
+                    div()
+                        .id(("exp-tab", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(if is_active { theme.bg_default } else { theme.transparent() })
+                        .border_1()
+                        .border_color(if is_active { theme.border_default } else { theme.transparent() })
+                        .hover(|s| if is_active { s } else { s.bg(theme.bg_hover) })
+                        .text_size(px(12.0))
+                        .text_color(if is_active { theme.text_strong } else { theme.text_subtle })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, w, cx| oa_sel(SidebarAction::SelectTab(i), w, cx)))
+                        .child(icon_svg(tab.icon(), 12.0, if is_active { theme.brand_400 } else { theme.icon_muted }))
+                        .child(div().max_w(px(160.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(tab.title()))
+                        .child(
+                            div()
+                                .id(("exp-tab-x", i))
+                                .p(px(2.0))
+                                .rounded(px(3.0))
+                                .hover(|s| s.bg(theme.bg_pressed))
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    cx.stop_propagation();
+                                    oa_cls(SidebarAction::CloseTab(i), w, cx);
+                                }))
+                                .child(icon_svg("icons/x.svg", 10.0, theme.icon_muted)),
+                        ),
+                ),
             );
         }
 
@@ -789,7 +1070,7 @@ pub fn render_explorer_shell(
         main_col = main_col.child(tab_bar);
     }
 
-    main_col = main_col.child(div().flex_1().min_h_0().w_full().child(viewport_content));
+    main_col = main_col.child(div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden().child(viewport_content));
 
     div()
         .id("explorer-shell-root")
@@ -819,39 +1100,47 @@ fn render_nav_group(
 ) -> gpui::Div {
     let grp_key = label.to_string();
     let oa_toggle = on_action.clone();
-    let mut group = div().flex().flex_col().child(
-        div()
-            .id(gpui::SharedString::from(format!("nav-grp-{label}")))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(6.0))
-            .py(px(6.0))
-            .rounded(px(5.0))
-            .hover(|s| s.bg(theme.bg_hover))
-            .cursor_pointer()
-            .on_click(cx.listener(move |_, _, w, cx| oa_toggle(SidebarAction::ToggleGroup(grp_key.clone()), w, cx)))
-            .child(icon_svg(icon, 14.0, theme.icon_muted))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::NORMAL)
-                    .text_color(theme.text_subtle)
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(label.to_string()),
-            ),
-    );
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .mb(px(if expanded { 8.0 } else { 2.0 }))
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("nav-grp-{label}")))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(6.0))
+                .py(px(3.5))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_muted))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, w, cx| oa_toggle(SidebarAction::ToggleGroup(grp_key.clone()), w, cx)))
+                .child(icon_svg(icon, 13.5, theme.icon_muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(theme.text_subtle)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(label.to_string()),
+                )
+                .child(icon_svg(
+                    if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                    10.5,
+                    theme.icon_muted,
+                )),
+        );
 
     if expanded {
         let mut list = div()
             .ml(px(12.0))
-            .mb(px(6.0))
-            .border_l_1()
-            .border_color(theme.border_subtle)
+            .border_l_2()
+            .border_color(theme.border_default)
             .flex()
-            .flex_col()
-            .gap(px(1.0));
+            .flex_col();
         for (path, title) in items {
             list = list.child(render_nav_leaf(label, path, title, active_path, theme, on_action.clone(), cx));
         }
@@ -873,20 +1162,22 @@ fn render_nav_leaf(
     let is_active = active_path == path;
     let p_nav = path.clone();
     let p_mid = path.clone();
+    let p_fav = path.clone();
     let oa_nav = on_action.clone();
-    let oa_mid = on_action;
+    let oa_mid = on_action.clone();
+    let oa_fav = on_action;
 
     div()
         .id(gpui::SharedString::from(format!("nav-item-{scope}-{path}")))
         .relative()
         .flex()
         .items_center()
-        .pl(px(11.0))
-        .pr(px(8.0))
-        .py(px(5.5))
-        .rounded_r(px(5.0))
-        .bg(if is_active { theme.bg_muted } else { theme.transparent() })
-        .hover(|s| if is_active { s } else { s.bg(theme.bg_hover) })
+        .pl(px(9.0))
+        .pr(px(6.0))
+        .py(px(3.5))
+        .rounded_r(px(4.0))
+        .bg(if is_active { theme.bg_strong } else { theme.transparent() })
+        .hover(|s| if is_active { s } else { s.bg(theme.bg_strong.opacity(0.6)) })
         .cursor_pointer()
         .on_click(cx.listener(move |_, ev: &gpui::ClickEvent, w, cx| {
             if crate::theme::is_primary_modifier(&ev.modifiers()) {
@@ -898,11 +1189,14 @@ fn render_nav_leaf(
         .on_mouse_down(MouseButton::Middle, cx.listener(move |_, _, w, cx| {
             oa_mid(SidebarAction::OpenNavInNewTab(p_mid.clone()), w, cx);
         }))
+        .on_mouse_down(MouseButton::Right, cx.listener(move |_, _, w, cx| {
+            oa_fav(SidebarAction::ToggleFavorite(p_fav.clone()), w, cx);
+        }))
         .when(is_active, |el| {
             el.child(
                 div()
                     .absolute()
-                    .left(px(-1.0))
+                    .left(px(-2.0))
                     .top_0()
                     .bottom_0()
                     .w(px(2.0))
@@ -911,9 +1205,9 @@ fn render_nav_leaf(
         })
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .font_weight(if is_active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                .text_color(if is_active { theme.text_strong } else { theme.text_default })
+                .text_color(if is_active { theme.text_default } else { theme.text_muted })
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()

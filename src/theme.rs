@@ -2,13 +2,8 @@ use crate::k8s::resources::StatusSeverity;
 use gpui::{Hsla, WindowAppearance, hsla, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
-pub const MONO_FONT: &str = if cfg!(target_os = "windows") {
-    "Consolas"
-} else if cfg!(target_os = "macos") {
-    "Menlo"
-} else {
-    "monospace"
-};
+pub const UI_FONT: &str = "Inter";
+pub const MONO_FONT: &str = "JetBrains Mono";
 
 pub const PRIMARY_KEY_LABEL: &str = if cfg!(target_os = "macos") {
     "⌘"
@@ -64,6 +59,7 @@ impl ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct ThemePalette {
     pub is_dark: bool,
 
@@ -135,6 +131,7 @@ pub struct ThemePalette {
     pub border_subtle: Hsla,
     pub border_default: Hsla,
     pub border_strong: Hsla,
+    pub border_bold: Hsla,
     pub border_card: Hsla,
     pub border_focus: Hsla,
 
@@ -175,14 +172,14 @@ impl ThemePalette {
         Self {
             is_dark: true,
 
-            bg_default: rgb(0x161618).into(),
-            bg_subtle: rgb(0x111113).into(),
+            bg_default: rgb(0x18181b).into(),
+            bg_subtle: rgb(0x09090b).into(),
             bg_muted: rgb(0x27272a).into(),
             bg_strong: rgb(0x3f3f46).into(),
-            bg_elevated: rgb(0x1c1c1f).into(),
-            bg_card: rgb(0x1c1c1f).into(),
+            bg_elevated: rgb(0x18181b).into(),
+            bg_card: rgb(0x1d1d20).into(),
             bg_inverse: rgb(0xfafafa).into(),
-            bg_selected: rgb(0x172233).into(),
+            bg_selected: rgb(0x1f242c).into(),
             bg_hover: rgba(0xffffff0d).into(),
             bg_pressed: rgba(0xffffff1a).into(),
             bg_overlay: rgba(0x000000a3).into(),
@@ -237,6 +234,7 @@ impl ThemePalette {
             border_subtle: rgb(0x27272a).into(),
             border_default: rgb(0x3f3f46).into(),
             border_strong: rgb(0x52525c).into(),
+            border_bold: rgb(0x71717b).into(),
             border_card: rgb(0x27272a).into(),
             border_focus: rgb(0x60a7e9).into(),
 
@@ -328,6 +326,7 @@ impl ThemePalette {
             border_subtle: rgb(0xf4f4f5).into(),
             border_default: rgb(0xe4e4e7).into(),
             border_strong: rgb(0xd4d4d8).into(),
+            border_bold: rgb(0x9f9fa9).into(),
             border_card: rgb(0xe4e4e7).into(),
             border_focus: rgb(0x3889e3).into(),
 
@@ -421,6 +420,25 @@ impl ThemePalette {
 
     pub fn transparent(&self) -> Hsla {
         hsla(0.0, 0.0, 0.0, 0.0)
+    }
+
+    pub fn provider_color(&self, provider: crate::k8s::contexts::ClusterProvider) -> Hsla {
+        use crate::k8s::contexts::ClusterProvider;
+        let hex = match provider {
+            ClusterProvider::Eks => if self.is_dark { 0xffb347 } else { 0xd97706 },
+            ClusterProvider::Aks => if self.is_dark { 0x38bdf8 } else { 0x0078d4 },
+            ClusterProvider::Gke => if self.is_dark { 0x60a5fa } else { 0x2563eb },
+            ClusterProvider::DigitalOcean => if self.is_dark { 0x38bdf8 } else { 0x0080ff },
+            ClusterProvider::Oracle => if self.is_dark { 0xf87171 } else { 0xdc2626 },
+            ClusterProvider::DockerDesktop => if self.is_dark { 0x38bdf8 } else { 0x0284c7 },
+            ClusterProvider::Minikube => if self.is_dark { 0x60a7e9 } else { 0x146ed7 },
+            ClusterProvider::OrbStack => if self.is_dark { 0xa78bfa } else { 0x7c3aed },
+            ClusterProvider::Kind => if self.is_dark { 0x60a7e9 } else { 0x146ed7 },
+            ClusterProvider::K3s => if self.is_dark { 0xfbbf24 } else { 0xd97706 },
+            ClusterProvider::Aliyun => if self.is_dark { 0xfb923c } else { 0xea580c },
+            ClusterProvider::Generic => if self.is_dark { 0x60a7e9 } else { 0x146ed7 },
+        };
+        rgb(hex).into()
     }
 }
 

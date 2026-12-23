@@ -1,11 +1,18 @@
 use crate::k8s::resources::ResourceSpec;
 use crate::preferences::Workspace;
-use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Home,
     Explorer,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompareTarget {
+    pub context: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub spec: ResourceSpec,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +29,10 @@ pub enum TabContent {
         spec: ResourceSpec,
         initial_subtab: DetailSubTab,
     },
+    Compare {
+        left: CompareTarget,
+        right: CompareTarget,
+    },
 }
 
 impl TabContent {
@@ -31,6 +42,7 @@ impl TabContent {
             TabContent::ResourcesOverview => "Resources".to_string(),
             TabContent::List { spec } => spec.title.clone(),
             TabContent::Detail { name, .. } => name.clone(),
+            TabContent::Compare { left, right } => format!("{} ↔ {}", left.name, right.name),
         }
     }
 
@@ -40,6 +52,7 @@ impl TabContent {
             TabContent::ResourcesOverview => "icons/cpu.svg",
             TabContent::List { spec } => spec_icon(&spec.kind),
             TabContent::Detail { spec, .. } => spec_icon(&spec.kind),
+            TabContent::Compare { .. } => "icons/git-compare.svg",
         }
     }
 
@@ -51,30 +64,34 @@ impl TabContent {
             TabContent::Detail { context, namespace, name, spec, .. } => {
                 format!("{}/{context}/{}/{name}", spec.path, namespace.as_deref().unwrap_or("-"))
             }
-        }
-    }
-
-    pub fn matches_list(&self, path: &str) -> bool {
-        match self {
-            TabContent::Health => path == "health",
-            TabContent::ResourcesOverview => path == "resources",
-            TabContent::List { spec } => spec.path == path,
-            TabContent::Detail { .. } => false,
+            TabContent::Compare { left, right } => {
+                format!(
+                    "compare/{}/{}/{}/{}/{}/{}/{}",
+                    left.spec.path,
+                    left.context,
+                    left.namespace.as_deref().unwrap_or("-"),
+                    left.name,
+                    right.context,
+                    right.namespace.as_deref().unwrap_or("-"),
+                    right.name
+                )
+            }
         }
     }
 }
 
 pub fn spec_icon(kind: &str) -> &'static str {
     match kind {
-        "Node" => "icons/server.svg",
+        "Node" | "NodePool" | "NodeClaim" | "EC2NodeClass" | "AKSNodeClass" | "GCENodeClass" => "icons/server.svg",
         "Namespace" | "Event" | "Lease" => "icons/kubernetes.svg",
+        "Application" | "Rollout" | "AnalysisRun" | "Kustomization" | "GitRepository" | "HelmRepository" => "icons/git-branch.svg",
         "Deployment" | "Pod" | "ReplicaSet" | "DaemonSet" | "StatefulSet" | "Job" | "CronJob" => "icons/layers.svg",
-        "Release" => "icons/helm.svg",
-        "Service" | "Ingress" | "NetworkPolicy" | "EndpointSlice" | "IngressClass" => "icons/network.svg",
-        "Secret" | "ConfigMap" | "HorizontalPodAutoscaler" | "PodTemplate" | "LimitRange" | "ResourceQuota" | "PodDisruptionBudget" => "icons/sliders.svg",
-        "PersistentVolume" | "PersistentVolumeClaim" | "VolumeAttachment" | "CSINode" | "CSIDriver" | "StorageClass" => "icons/hard-drive.svg",
-        "ServiceAccount" | "Role" | "RoleBinding" | "ClusterRole" | "ClusterRoleBinding" | "CertificateSigningRequest" => "icons/shield.svg",
-        "CustomResourceDefinition" | "PriorityClass" | "RuntimeClass" | "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => "icons/wrench.svg",
+        "Release" | "HelmRelease" => "icons/helm.svg",
+        "Service" | "Ingress" | "NetworkPolicy" | "EndpointSlice" | "IngressClass" | "Gateway" | "GatewayClass" | "HTTPRoute" | "GRPCRoute" | "TCPRoute" | "TLSRoute" => "icons/network.svg",
+        "Secret" | "ExternalSecret" | "SecretStore" | "ClusterSecretStore" | "ConfigMap" | "HorizontalPodAutoscaler" | "VerticalPodAutoscaler" | "ScaledObject" | "PodTemplate" | "LimitRange" | "ResourceQuota" | "PodDisruptionBudget" => "icons/sliders.svg",
+        "PersistentVolume" | "PersistentVolumeClaim" | "VolumeAttachment" | "CSINode" | "CSIDriver" | "StorageClass" | "VolumeAttributesClass" => "icons/hard-drive.svg",
+        "ServiceAccount" | "Role" | "RoleBinding" | "ClusterRole" | "ClusterRoleBinding" | "CertificateSigningRequest" | "Certificate" | "Issuer" | "ClusterIssuer" => "icons/shield.svg",
+        "CustomResourceDefinition" | "PriorityClass" | "RuntimeClass" | "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" | "MutatingAdmissionPolicy" | "MutatingAdmissionPolicyBinding" | "ValidatingAdmissionPolicy" | "ValidatingAdmissionPolicyBinding" => "icons/wrench.svg",
         _ => "icons/puzzle.svg",
     }
 }
@@ -101,7 +118,6 @@ pub struct Toast {
     pub kind: ToastKind,
     pub title: String,
     pub message: Option<String>,
-    pub created_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +126,44 @@ pub struct DeleteTarget {
     pub namespace: Option<String>,
     pub spec: ResourceSpec,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Kubeconfig,
+    Contexts,
+    Workspaces,
+    LogViewer,
+    Terminal,
+    Shortcuts,
+    Update,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingConfirmAction {
+    Restart {
+        context: String,
+        namespace: String,
+        spec: ResourceSpec,
+        name: String,
+    },
+    ToggleCordon {
+        context: String,
+        name: String,
+        unschedulable: bool,
+    },
+    TriggerCronJob {
+        context: String,
+        namespace: String,
+        name: String,
+    },
+    Reconcile {
+        context: String,
+        namespace: Option<String>,
+        spec: ResourceSpec,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -131,8 +185,8 @@ pub enum ActiveModal {
         namespace: String,
         spec: ResourceSpec,
         name: String,
-        replicas: i32,
     },
+    ActionConfirm(PendingConfirmAction),
     DeleteConfirm {
         targets: Vec<DeleteTarget>,
     },
@@ -140,7 +194,7 @@ pub enum ActiveModal {
         existing: Option<Workspace>,
         contexts: Vec<String>,
     },
-    Settings,
+    Settings(SettingsTab),
     Shortcuts,
     Update,
 }

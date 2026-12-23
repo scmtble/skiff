@@ -1,13 +1,17 @@
+use crate::k8s::cache::{WatchSubscription, wait_any_change};
 use crate::k8s::contexts::ClusterPool;
 use crate::k8s::resources::{ResourceItem, StatusSeverity, find_spec_by_path, helm_release_spec};
 use crate::k8s::runtime;
-use crate::k8s::watcher::fetch_resource_list;
 use crate::theme::ThemePalette;
-use crate::ui::components::{btn_ghost, card_container, empty_state, icon_svg, status_badge, status_dot};
+use crate::ui::components::{
+    btn_ghost, card_container, empty_state, icon_svg, no_window_drag, status_badge, status_dot,
+    window_header_bar,
+};
 use crate::ui::namespace_picker::{NamespacePicker, NamespacePickerEvent};
 use crate::views::types::DetailSubTab;
 use gpui::{Context, Entity, Subscription, div, prelude::*, px};
 use std::collections::BTreeMap;
+use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HealthMode {
@@ -51,8 +55,17 @@ pub struct HealthView {
     namespaces: Vec<String>,
     ns_picker: Entity<NamespacePicker>,
     pending_ns_emit: Option<Vec<String>>,
+    watch_abort: Option<AbortHandle>,
     _sub: Subscription,
     _fetch_task: Option<gpui::Task<()>>,
+}
+
+impl Drop for HealthView {
+    fn drop(&mut self) {
+        if let Some(h) = self.watch_abort.take() {
+            h.abort();
+        }
+    }
 }
 
 impl HealthView {
@@ -69,7 +82,7 @@ impl HealthView {
             let NamespacePickerEvent::Changed(nss) = ev;
             this.namespaces = nss.clone();
             this.pending_ns_emit = Some(nss.clone());
-            this.refresh(cx);
+            this.start_watch(false, cx);
         });
         let mut view = Self {
             mode: HealthMode::Cluster,
@@ -80,10 +93,11 @@ impl HealthView {
             namespaces,
             ns_picker,
             pending_ns_emit: None,
+            watch_abort: None,
             _sub: sub,
             _fetch_task: None,
         };
-        view.refresh(cx);
+        view.start_watch(false, cx);
         view
     }
 
@@ -109,78 +123,181 @@ impl HealthView {
             self.contexts = contexts;
             self.namespaces = namespaces.clone();
             self.ns_picker.update(cx, |p, cx| p.set_selected(namespaces, cx));
-            self.refresh(cx);
+            self.start_watch(false, cx);
         }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.loading = true;
+        self.start_watch(true, cx);
+    }
+
+    fn start_watch(&mut self, force_resync: bool, cx: &mut Context<Self>) {
+        if let Some(h) = self.watch_abort.take() {
+            h.abort();
+        }
+        self._fetch_task = None;
+
+        let store = self.pool.store().clone();
+        let specs = [
+            find_spec_by_path("v1/Node", &[]).unwrap(),
+            find_spec_by_path("v1/Pod", &[]).unwrap(),
+            find_spec_by_path("apps/v1/Deployment", &[]).unwrap(),
+            find_spec_by_path("apps/v1/StatefulSet", &[]).unwrap(),
+            find_spec_by_path("apps/v1/DaemonSet", &[]).unwrap(),
+            find_spec_by_path("batch/v1/Job", &[]).unwrap(),
+            find_spec_by_path("batch/v1/CronJob", &[]).unwrap(),
+            find_spec_by_path("policy/v1/PodDisruptionBudget", &[]).unwrap(),
+            helm_release_spec(),
+            find_spec_by_path("events.k8s.io/v1/Event", &[]).unwrap(),
+        ];
+
+        // 0ms Instant Hydration from shared ResourceStore
+        let mut init_snap = HealthSnapshot::default();
+        let mut hydrated_any = false;
+        for ctx in &self.contexts {
+            if let Some(v) = store.query(ctx, &[], &specs[0]) { hydrated_any = true; init_snap.nodes.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[1]) { hydrated_any = true; init_snap.pods.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[2]) { hydrated_any = true; init_snap.deployments.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[3]) { hydrated_any = true; init_snap.statefulsets.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[4]) { hydrated_any = true; init_snap.daemonsets.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[5]) { hydrated_any = true; init_snap.jobs.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[6]) { hydrated_any = true; init_snap.cronjobs.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[7]) { hydrated_any = true; init_snap.pdbs.extend(v); }
+            if let Some(v) = store.query(ctx, &self.namespaces, &specs[8]) { hydrated_any = true; init_snap.releases.extend(v); }
+            if let Some(mut v) = store.query(ctx, &self.namespaces, &specs[9]) {
+                hydrated_any = true;
+                v.retain(|e| e.status_text == "Warning");
+                init_snap.events.extend(v);
+            }
+        }
+        init_snap.events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        init_snap.events.truncate(40);
+        self.snapshot = init_snap;
+        self.loading = !self.contexts.is_empty() && !hydrated_any;
         cx.notify();
+
+        if self.contexts.is_empty() {
+            return;
+        }
 
         let pool = self.pool.clone();
         let contexts = self.contexts.clone();
         let namespaces = self.namespaces.clone();
-        let (tx, rx) = async_channel::bounded(1);
+        let (tx, rx) = async_channel::bounded::<(HealthSnapshot, bool)>(4);
 
-        runtime::spawn(async move {
-            let mut snap = HealthSnapshot::default();
-            let node_spec = find_spec_by_path("v1/Node", &[]).unwrap();
-            let pod_spec = find_spec_by_path("v1/Pod", &[]).unwrap();
-            let dep_spec = find_spec_by_path("apps/v1/Deployment", &[]).unwrap();
-            let sts_spec = find_spec_by_path("apps/v1/StatefulSet", &[]).unwrap();
-            let ds_spec = find_spec_by_path("apps/v1/DaemonSet", &[]).unwrap();
-            let job_spec = find_spec_by_path("batch/v1/Job", &[]).unwrap();
-            let cj_spec = find_spec_by_path("batch/v1/CronJob", &[]).unwrap();
-            let pdb_spec = find_spec_by_path("policy/v1/PodDisruptionBudget", &[]).unwrap();
-            let ev_spec = find_spec_by_path("events.k8s.io/v1/Event", &[]).unwrap();
-            let helm_spec = helm_release_spec();
-
+        let handle = runtime::spawn(async move {
+            let store = pool.store().clone();
+            let mut subs: Vec<(usize, WatchSubscription)> = Vec::new();
             for ctx in &contexts {
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &[], &node_spec).await {
-                    snap.nodes.extend(v);
-                }
-                match fetch_resource_list(&pool, ctx, &namespaces, &pod_spec).await {
-                    Ok(v) => snap.pods.extend(v),
-                    Err(e) => snap.errors.push(format!("{ctx}: {e}")),
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &dep_spec).await {
-                    snap.deployments.extend(v);
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &sts_spec).await {
-                    snap.statefulsets.extend(v);
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &ds_spec).await {
-                    snap.daemonsets.extend(v);
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &job_spec).await {
-                    snap.jobs.extend(v);
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &cj_spec).await {
-                    snap.cronjobs.extend(v);
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &pdb_spec).await {
-                    snap.pdbs.extend(v);
-                }
-                if let Ok(v) = fetch_resource_list(&pool, ctx, &namespaces, &helm_spec).await {
-                    snap.releases.extend(v);
-                }
-                if let Ok(mut v) = fetch_resource_list(&pool, ctx, &namespaces, &ev_spec).await {
-                    v.retain(|e| e.status_text == "Warning");
-                    snap.events.extend(v);
+                for (kind_idx, sp) in specs.iter().enumerate() {
+                    let ns_scope: &[String] = if kind_idx == 0 { &[] } else { &namespaces };
+                    let sub = if force_resync {
+                        store.force_resync(&pool, ctx, ns_scope, sp)
+                    } else {
+                        store.subscribe(&pool, ctx, ns_scope, sp)
+                    };
+                    subs.push((kind_idx, sub));
                 }
             }
-            snap.events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-            snap.events.truncate(40);
-            let _ = tx.send(snap).await;
+
+            let build_snap = |subs: &[(usize, WatchSubscription)]| {
+                let mut snap = HealthSnapshot::default();
+                let mut pods_loading = false;
+                for (kind_idx, sub) in subs {
+                    let sp = &specs[*kind_idx];
+                    let ns_scope: &[String] = if *kind_idx == 0 { &[] } else { &namespaces };
+                    let items = sub.items(ns_scope, sp.namespaced);
+                    let st = sub.status();
+                    if *kind_idx == 1 {
+                        if st.loading {
+                            pods_loading = true;
+                        }
+                        if let Some(err) = st.error {
+                            snap.errors.push(format!("{}: {err}", sub.context()));
+                        }
+                    }
+                    match kind_idx {
+                        0 => snap.nodes.extend(items),
+                        1 => snap.pods.extend(items),
+                        2 => snap.deployments.extend(items),
+                        3 => snap.statefulsets.extend(items),
+                        4 => snap.daemonsets.extend(items),
+                        5 => snap.jobs.extend(items),
+                        6 => snap.cronjobs.extend(items),
+                        7 => snap.pdbs.extend(items),
+                        8 => snap.releases.extend(items),
+                        9 => snap.events.extend(items.into_iter().filter(|e| e.status_text == "Warning")),
+                        _ => {}
+                    }
+                }
+                snap.events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                snap.events.truncate(40);
+                let is_loading = pods_loading && snap.pods.is_empty() && snap.nodes.is_empty();
+                (snap, is_loading)
+            };
+
+            let initial = build_snap(&subs);
+            if tx.send(initial).await.is_err() {
+                return;
+            }
+
+            let mut raw_subs: Vec<WatchSubscription> = subs.into_iter().map(|(_, s)| s).collect();
+            let kinds: Vec<usize> = (0..contexts.len()).flat_map(|_| 0..specs.len()).collect();
+
+            loop {
+                if !wait_any_change(&mut raw_subs).await {
+                    break;
+                }
+                let mut snap = HealthSnapshot::default();
+                let mut pods_loading = false;
+                for (idx, sub) in raw_subs.iter().enumerate() {
+                    let kind_idx = kinds[idx];
+                    let sp = &specs[kind_idx];
+                    let ns_scope: &[String] = if kind_idx == 0 { &[] } else { &namespaces };
+                    let items = sub.items(ns_scope, sp.namespaced);
+                    let st = sub.status();
+                    if kind_idx == 1 {
+                        if st.loading {
+                            pods_loading = true;
+                        }
+                        if let Some(err) = st.error {
+                            snap.errors.push(format!("{}: {err}", sub.context()));
+                        }
+                    }
+                    match kind_idx {
+                        0 => snap.nodes.extend(items),
+                        1 => snap.pods.extend(items),
+                        2 => snap.deployments.extend(items),
+                        3 => snap.statefulsets.extend(items),
+                        4 => snap.daemonsets.extend(items),
+                        5 => snap.jobs.extend(items),
+                        6 => snap.cronjobs.extend(items),
+                        7 => snap.pdbs.extend(items),
+                        8 => snap.releases.extend(items),
+                        9 => snap.events.extend(items.into_iter().filter(|e| e.status_text == "Warning")),
+                        _ => {}
+                    }
+                }
+                snap.events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                snap.events.truncate(40);
+                let is_loading = pods_loading && snap.pods.is_empty() && snap.nodes.is_empty();
+                if tx.send((snap, is_loading)).await.is_err() {
+                    break;
+                }
+            }
         });
+        self.watch_abort = Some(handle.abort_handle());
 
         self._fetch_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(snap) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
+            while let Ok((snap, loading)) = rx.recv().await {
+                let ok = this.update(cx, |this, cx| {
                     this.snapshot = snap;
-                    this.loading = false;
+                    this.loading = loading;
                     cx.notify();
                 });
+                if ok.is_err() {
+                    break;
+                }
             }
         }));
     }
@@ -200,15 +317,17 @@ impl HealthView {
         }
 
         // Compact top toolbar: [NamespacePicker] [Cluster | Namespaces] ... [Refresh]
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .px(px(12.0))
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .flex_shrink_0()
+        let header = window_header_bar(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(48.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex_shrink_0(),
+        )
             .child(
                 div()
                     .flex()
@@ -216,13 +335,15 @@ impl HealthView {
                     .gap(px(8.0))
                     .child(self.ns_picker.clone())
                     .child(
-                        div()
-                            .flex()
-                            .p(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(theme.bg_muted)
-                            .border_1()
-                            .border_color(theme.border_default)
+                        no_window_drag(
+                            div()
+                                .flex()
+                                .p(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_muted)
+                                .border_1()
+                                .border_color(theme.border_default),
+                        )
                             .child(
                                 div()
                                     .id("health-mode-cluster")
@@ -275,10 +396,7 @@ impl HealthView {
             );
 
         let mut body = div()
-            .id("health-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .w_full()
             .p(px(16.0))
             .flex()
             .flex_col()
@@ -534,9 +652,9 @@ impl HealthView {
                     );
                 } else {
                     for (idx, ev) in self.snapshot.events.iter().take(15).enumerate() {
-                        let reason = ev.columns.get(1).cloned().unwrap_or_default();
-                        let obj = ev.columns.get(3).cloned().unwrap_or_default();
-                        let msg = ev.columns.get(4).cloned().unwrap_or_default();
+                        let obj = ev.columns.get(1).cloned().unwrap_or_default();
+                        let reason = ev.columns.get(2).cloned().unwrap_or_default();
+                        let msg = ev.columns.get(3).cloned().unwrap_or_default();
                         let age = ev.columns.get(6).cloned().unwrap_or_default();
                         ev_card = ev_card.child(
                             div()
@@ -633,6 +751,14 @@ impl HealthView {
                 });
             }))
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .id("health-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
     }
 }

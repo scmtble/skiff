@@ -1,20 +1,64 @@
+use crate::k8s::cache::{WatchSubscription, wait_any_change};
 use crate::k8s::contexts::ClusterPool;
 use crate::k8s::resources::{
     ResourceItem, find_spec_by_path, format_bytes, format_cpu, parse_cpu_millicores, parse_memory_bytes,
 };
 use crate::k8s::runtime;
-use crate::k8s::watcher::{fetch_node_metrics, fetch_pod_metrics, fetch_resource_list};
+use crate::k8s::watcher::{NodeMetric, PodMetric};
 use crate::theme::ThemePalette;
-use crate::ui::components::{btn_ghost, card_container, empty_state, icon_svg, progress_bar};
+use crate::ui::components::{
+    btn_ghost, card_container, context_pill, empty_state, icon_svg, progress_bar,
+    window_header_bar,
+};
 use crate::ui::namespace_picker::{NamespacePicker, NamespacePickerEvent};
 use gpui::{Context, Entity, Subscription, div, prelude::*, px};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkloadFilter {
     NearLimit,
     OverRequest,
     UnusedRequests,
+}
+
+impl WorkloadFilter {
+    fn thresholds(self) -> &'static [u32] {
+        match self {
+            WorkloadFilter::NearLimit => &[70, 80, 90, 95],
+            WorkloadFilter::OverRequest => &[100, 125, 150, 200],
+            WorkloadFilter::UnusedRequests => &[50, 25, 10, 5],
+        }
+    }
+
+    fn default_threshold(self) -> u32 {
+        match self {
+            WorkloadFilter::NearLimit => 80,
+            WorkloadFilter::OverRequest => 100,
+            WorkloadFilter::UnusedRequests => 25,
+        }
+    }
+
+    fn description(self, threshold: u32) -> String {
+        match self {
+            WorkloadFilter::NearLimit => format!("Pods using at least {threshold}% of their CPU or memory limit"),
+            WorkloadFilter::OverRequest => format!("Pods exceeding {threshold}% of their CPU or memory request"),
+            WorkloadFilter::UnusedRequests => format!("Pods using at most {threshold}% of their CPU or memory request"),
+        }
+    }
+
+    fn basis_label(self) -> &'static str {
+        match self {
+            WorkloadFilter::NearLimit => "% of limit",
+            WorkloadFilter::OverRequest | WorkloadFilter::UnusedRequests => "% of request",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMetric {
+    Cpu,
+    Memory,
 }
 
 #[derive(Clone, Default)]
@@ -29,6 +73,31 @@ struct NodeUsage {
     pods_alloc: usize,
 }
 
+#[derive(Clone)]
+struct WorkloadRow {
+    context: String,
+    namespace: String,
+    pod_name: String,
+    oom_killed: bool,
+    cpu_usage_m: Option<f64>,
+    cpu_req_m: Option<f64>,
+    cpu_lim_m: Option<f64>,
+    mem_usage_b: Option<u64>,
+    mem_req_b: Option<u64>,
+    mem_lim_b: Option<u64>,
+    cpu_pct: Option<f64>,
+    mem_pct: Option<f64>,
+}
+
+pub enum ResourcesAction {
+    NamespacesChanged(Vec<String>),
+    OpenPod {
+        context: String,
+        namespace: Option<String>,
+        name: String,
+    },
+}
+
 pub struct ResourcesOverviewView {
     pool: ClusterPool,
     contexts: Vec<String>,
@@ -37,11 +106,24 @@ pub struct ResourcesOverviewView {
     pending_ns_emit: Option<Vec<String>>,
     loading: bool,
     filter: WorkloadFilter,
+    threshold_pct: u32,
+    sort_by: SortMetric,
+    sort_desc: bool,
+    collapsed_groups: HashSet<String>,
     nodes: Vec<NodeUsage>,
     pods: Vec<ResourceItem>,
     has_metrics: bool,
+    watch_abort: Option<AbortHandle>,
     _sub: Subscription,
     _task: Option<gpui::Task<()>>,
+}
+
+impl Drop for ResourcesOverviewView {
+    fn drop(&mut self) {
+        if let Some(h) = self.watch_abort.take() {
+            h.abort();
+        }
+    }
 }
 
 impl ResourcesOverviewView {
@@ -58,8 +140,9 @@ impl ResourcesOverviewView {
             let NamespacePickerEvent::Changed(nss) = ev;
             this.namespaces = nss.clone();
             this.pending_ns_emit = Some(nss.clone());
-            this.refresh(cx);
+            this.start_watch(false, cx);
         });
+        let filter = WorkloadFilter::NearLimit;
         let mut view = Self {
             pool,
             contexts,
@@ -67,14 +150,19 @@ impl ResourcesOverviewView {
             ns_picker,
             pending_ns_emit: None,
             loading: true,
-            filter: WorkloadFilter::NearLimit,
+            filter,
+            threshold_pct: filter.default_threshold(),
+            sort_by: SortMetric::Memory,
+            sort_desc: true,
+            collapsed_groups: HashSet::new(),
             nodes: Vec::new(),
             pods: Vec::new(),
             has_metrics: false,
+            watch_abort: None,
             _sub: sub,
             _task: None,
         };
-        view.refresh(cx);
+        view.start_watch(false, cx);
         view
     }
 
@@ -100,102 +188,338 @@ impl ResourcesOverviewView {
             self.contexts = contexts;
             self.namespaces = namespaces.clone();
             self.ns_picker.update(cx, |p, cx| p.set_selected(namespaces, cx));
-            self.refresh(cx);
+            self.start_watch(false, cx);
         }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.loading = true;
-        cx.notify();
-        let pool = self.pool.clone();
-        let contexts = self.contexts.clone();
-        let namespaces = self.namespaces.clone();
-        let (tx, rx) = async_channel::bounded(1);
+        self.start_watch(true, cx);
+    }
 
-        runtime::spawn(async move {
-            let node_spec = find_spec_by_path("v1/Node", &[]).unwrap();
-            let pod_spec = find_spec_by_path("v1/Pod", &[]).unwrap();
-            let mut node_usages = Vec::new();
-            let mut all_pods = Vec::new();
-            let mut any_metrics = false;
+    fn build_overview(
+        contexts: &[String],
+        raw_nodes_by_ctx: &HashMap<String, Vec<ResourceItem>>,
+        raw_pods_by_ctx: &HashMap<String, Vec<ResourceItem>>,
+        n_metrics_by_ctx: &HashMap<String, HashMap<String, NodeMetric>>,
+        p_metrics_by_ctx: &HashMap<String, HashMap<String, PodMetric>>,
+    ) -> (Vec<NodeUsage>, Vec<ResourceItem>, bool) {
+        let mut node_usages = Vec::new();
+        let mut all_pods = Vec::new();
+        let mut any_metrics = false;
 
-            for ctx in &contexts {
-                let raw_nodes = fetch_resource_list(&pool, ctx, &[], &node_spec).await.unwrap_or_default();
-                let mut ctx_pods = fetch_resource_list(&pool, ctx, &namespaces, &pod_spec).await.unwrap_or_default();
-                let n_metrics = fetch_node_metrics(&pool, ctx).await;
-                let p_metrics = fetch_pod_metrics(&pool, ctx, None).await;
-                if !n_metrics.is_empty() || !p_metrics.is_empty() {
-                    any_metrics = true;
-                }
+        for ctx in contexts {
+            let raw_nodes = raw_nodes_by_ctx.get(ctx).cloned().unwrap_or_default();
+            let mut ctx_pods = raw_pods_by_ctx.get(ctx).cloned().unwrap_or_default();
+            let n_metrics = n_metrics_by_ctx.get(ctx);
+            let p_metrics = p_metrics_by_ctx.get(ctx);
+            if n_metrics.map(|m| !m.is_empty()).unwrap_or(false)
+                || p_metrics.map(|m| !m.is_empty()).unwrap_or(false)
+            {
+                any_metrics = true;
+            }
 
-                let mut pods_per_node: HashMap<String, usize> = HashMap::new();
-                for pod in &mut ctx_pods {
+            let mut pods_per_node: HashMap<String, usize> = HashMap::new();
+            for pod in &mut ctx_pods {
+                let phase = pod.raw.pointer("/status/phase").and_then(|v| v.as_str()).unwrap_or("");
+                if phase != "Failed" && phase != "Succeeded" {
                     if let Some(nn) = pod.raw.pointer("/spec/nodeName").and_then(|v| v.as_str()) {
                         *pods_per_node.entry(nn.to_string()).or_insert(0) += 1;
                     }
-                    let key = format!("{}/{}", pod.namespace.as_deref().unwrap_or(""), pod.name);
-                    if let Some(pm) = p_metrics.get(&key) {
-                        pod.apply_metrics(Some(pm.cpu_m), Some(pm.mem_bytes));
+                }
+                let key = format!("{}/{}", pod.namespace.as_deref().unwrap_or(""), pod.name);
+                if let Some(pm) = p_metrics.and_then(|m| m.get(&key)) {
+                    pod.apply_metrics(Some(pm.cpu_m), Some(pm.mem_bytes));
+                }
+            }
+
+            for n in raw_nodes {
+                let cpu_cap = n.raw.pointer("/status/allocatable/cpu").and_then(|v| v.as_str()).and_then(parse_cpu_millicores).unwrap_or(1000.0);
+                let mem_cap = n.raw.pointer("/status/allocatable/memory").and_then(|v| v.as_str()).and_then(parse_memory_bytes).unwrap_or(1);
+                let pods_alloc = n.raw.pointer("/status/allocatable/pods").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(110);
+                let m = n_metrics.and_then(|mm| mm.get(&n.name));
+                node_usages.push(NodeUsage {
+                    context: ctx.clone(),
+                    pods_count: pods_per_node.get(&n.name).copied().unwrap_or(0),
+                    pods_alloc,
+                    cpu_used_m: m.map(|x| x.cpu_m),
+                    cpu_cap_m: cpu_cap,
+                    mem_used_b: m.map(|x| x.mem_bytes),
+                    mem_cap_b: mem_cap,
+                    name: n.name,
+                });
+            }
+
+            all_pods.extend(ctx_pods);
+        }
+        (node_usages, all_pods, any_metrics)
+    }
+
+    fn start_watch(&mut self, force_resync: bool, cx: &mut Context<Self>) {
+        if let Some(h) = self.watch_abort.take() {
+            h.abort();
+        }
+        self._task = None;
+
+        let store = self.pool.store().clone();
+        let node_spec = find_spec_by_path("v1/Node", &[]).unwrap();
+        let pod_spec = find_spec_by_path("v1/Pod", &[]).unwrap();
+
+        // 0ms Instant Hydration from shared ResourceStore + MetricsCache
+        let mut init_nodes = HashMap::new();
+        let mut init_pods = HashMap::new();
+        let mut init_nm = HashMap::new();
+        let mut init_pm = HashMap::new();
+        let mut hydrated_any = false;
+        for ctx in &self.contexts {
+            if let Some(v) = store.query(ctx, &[], &node_spec) {
+                hydrated_any = true;
+                init_nodes.insert(ctx.clone(), v);
+            }
+            if let Some(v) = store.query(ctx, &self.namespaces, &pod_spec) {
+                hydrated_any = true;
+                init_pods.insert(ctx.clone(), v);
+            }
+            if let Some(m) = store.peek_node_metrics(ctx) {
+                init_nm.insert(ctx.clone(), m);
+            }
+            if let Some(m) = store.peek_pod_metrics(ctx) {
+                init_pm.insert(ctx.clone(), m);
+            }
+        }
+        let (nu, ap, hm) = Self::build_overview(&self.contexts, &init_nodes, &init_pods, &init_nm, &init_pm);
+        self.nodes = nu;
+        self.pods = ap;
+        self.has_metrics = hm;
+        self.loading = !self.contexts.is_empty() && !hydrated_any;
+        cx.notify();
+
+        if self.contexts.is_empty() {
+            return;
+        }
+
+        let pool = self.pool.clone();
+        let contexts = self.contexts.clone();
+        let namespaces = self.namespaces.clone();
+        let (tx, rx) = async_channel::bounded::<(Vec<NodeUsage>, Vec<ResourceItem>, bool, bool)>(4);
+
+        let handle = runtime::spawn(async move {
+            let store = pool.store().clone();
+            let mut node_subs: Vec<WatchSubscription> = contexts
+                .iter()
+                .map(|c| {
+                    if force_resync {
+                        store.force_resync(&pool, c, &[], &node_spec)
+                    } else {
+                        store.subscribe(&pool, c, &[], &node_spec)
+                    }
+                })
+                .collect();
+            let mut pod_subs: Vec<WatchSubscription> = contexts
+                .iter()
+                .map(|c| {
+                    if force_resync {
+                        store.force_resync(&pool, c, &namespaces, &pod_spec)
+                    } else {
+                        store.subscribe(&pool, c, &namespaces, &pod_spec)
+                    }
+                })
+                .collect();
+
+            let mut nm_map = HashMap::new();
+            let mut pm_map = HashMap::new();
+            let initial_age = if force_resync {
+                std::time::Duration::from_secs(0)
+            } else {
+                std::time::Duration::from_secs(10)
+            };
+            for c in &contexts {
+                let (nm, pm) = tokio::join!(
+                    store.fetch_node_metrics_cached(&pool, c, initial_age),
+                    store.fetch_pod_metrics_cached(&pool, c, initial_age),
+                );
+                nm_map.insert(c.clone(), nm);
+                pm_map.insert(c.clone(), pm);
+            }
+
+            let snapshot = |node_subs: &[WatchSubscription],
+                            pod_subs: &[WatchSubscription],
+                            nm_map: &HashMap<String, HashMap<String, NodeMetric>>,
+                            pm_map: &HashMap<String, HashMap<String, PodMetric>>| {
+                let mut raw_nodes = HashMap::new();
+                let mut raw_pods = HashMap::new();
+                let mut loading = false;
+                for s in node_subs {
+                    if s.status().loading {
+                        loading = true;
+                    }
+                    raw_nodes.insert(s.context().to_string(), s.items(&[], false));
+                }
+                for s in pod_subs {
+                    if s.status().loading {
+                        loading = true;
+                    }
+                    raw_pods.insert(s.context().to_string(), s.items(&namespaces, true));
+                }
+                let (nu, ap, hm) = Self::build_overview(&contexts, &raw_nodes, &raw_pods, nm_map, pm_map);
+                let is_loading = loading && nu.is_empty() && ap.is_empty();
+                (nu, ap, hm, is_loading)
+            };
+
+            if tx.send(snapshot(&node_subs, &pod_subs, &nm_map, &pm_map)).await.is_err() {
+                return;
+            }
+
+            let mut metrics_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            metrics_tick.tick().await; // consume immediate tick
+
+            loop {
+                tokio::select! {
+                    ok = wait_any_change(&mut node_subs) => {
+                        if !ok { break; }
+                    }
+                    ok = wait_any_change(&mut pod_subs) => {
+                        if !ok { break; }
+                    }
+                    _ = metrics_tick.tick() => {
+                        for c in &contexts {
+                            let (nm, pm) = tokio::join!(
+                                store.fetch_node_metrics_cached(&pool, c, std::time::Duration::from_secs(10)),
+                                store.fetch_pod_metrics_cached(&pool, c, std::time::Duration::from_secs(10)),
+                            );
+                            nm_map.insert(c.clone(), nm);
+                            pm_map.insert(c.clone(), pm);
+                        }
                     }
                 }
-
-                for n in raw_nodes {
-                    let cpu_cap = n.raw.pointer("/status/allocatable/cpu").and_then(|v| v.as_str()).and_then(parse_cpu_millicores).unwrap_or(1000.0);
-                    let mem_cap = n.raw.pointer("/status/allocatable/memory").and_then(|v| v.as_str()).and_then(parse_memory_bytes).unwrap_or(1);
-                    let pods_alloc = n.raw.pointer("/status/allocatable/pods").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(110);
-                    let m = n_metrics.get(&n.name);
-                    node_usages.push(NodeUsage {
-                        context: ctx.clone(),
-                        pods_count: pods_per_node.get(&n.name).copied().unwrap_or(0),
-                        pods_alloc,
-                        cpu_used_m: m.map(|x| x.cpu_m),
-                        cpu_cap_m: cpu_cap,
-                        mem_used_b: m.map(|x| x.mem_bytes),
-                        mem_cap_b: mem_cap,
-                        name: n.name,
-                    });
+                if tx.send(snapshot(&node_subs, &pod_subs, &nm_map, &pm_map)).await.is_err() {
+                    break;
                 }
-
-                all_pods.extend(ctx_pods);
             }
-            let _ = tx.send((node_usages, all_pods, any_metrics)).await;
         });
+        self.watch_abort = Some(handle.abort_handle());
 
         self._task = Some(cx.spawn(async move |this, cx| {
-            if let Ok((nodes, pods, has_metrics)) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
+            while let Ok((nodes, pods, has_metrics, loading)) = rx.recv().await {
+                let ok = this.update(cx, |this, cx| {
                     this.nodes = nodes;
                     this.pods = pods;
                     this.has_metrics = has_metrics;
-                    this.loading = false;
+                    this.loading = loading;
                     cx.notify();
                 });
+                if ok.is_err() {
+                    break;
+                }
             }
         }));
+    }
+
+    fn compute_workload_rows(&self) -> Vec<WorkloadRow> {
+        let thresh = self.threshold_pct as f64;
+        let mut rows = Vec::new();
+        for p in &self.pods {
+            let phase = p.raw.pointer("/status/phase").and_then(|v| v.as_str()).unwrap_or("");
+            if phase == "Succeeded" || phase == "Failed" {
+                continue;
+            }
+            let oom_killed = p
+                .raw
+                .pointer("/status/containerStatuses")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|c| {
+                        c.pointer("/lastState/terminated/reason")
+                            .and_then(|v| v.as_str())
+                            == Some("OOMKilled")
+                    })
+                })
+                .unwrap_or(false);
+
+            let (cpu_pct, mem_pct) = match self.filter {
+                WorkloadFilter::NearLimit => (
+                    match (p.cpu_usage_m, p.cpu_lim_m) {
+                        (Some(u), Some(l)) if l > 0.0 => Some((u / l) * 100.0),
+                        _ => None,
+                    },
+                    match (p.mem_usage_bytes, p.mem_lim_bytes) {
+                        (Some(u), Some(l)) if l > 0 => Some((u as f64 / l as f64) * 100.0),
+                        _ => None,
+                    },
+                ),
+                WorkloadFilter::OverRequest | WorkloadFilter::UnusedRequests => (
+                    match (p.cpu_usage_m, p.cpu_req_m) {
+                        (Some(u), Some(r)) if r > 0.0 => Some((u / r) * 100.0),
+                        _ => None,
+                    },
+                    match (p.mem_usage_bytes, p.mem_req_bytes) {
+                        (Some(u), Some(r)) if r > 0 => Some((u as f64 / r as f64) * 100.0),
+                        _ => None,
+                    },
+                ),
+            };
+
+            let matches = match self.filter {
+                WorkloadFilter::NearLimit => {
+                    oom_killed
+                        || cpu_pct.map(|v| v >= thresh).unwrap_or(false)
+                        || mem_pct.map(|v| v >= thresh).unwrap_or(false)
+                }
+                WorkloadFilter::OverRequest => {
+                    cpu_pct.map(|v| v >= thresh).unwrap_or(false)
+                        || mem_pct.map(|v| v >= thresh).unwrap_or(false)
+                }
+                WorkloadFilter::UnusedRequests => {
+                    cpu_pct.map(|v| v <= thresh).unwrap_or(false)
+                        || mem_pct.map(|v| v <= thresh).unwrap_or(false)
+                }
+            };
+
+            if matches {
+                rows.push(WorkloadRow {
+                    context: p.context.clone(),
+                    namespace: p.namespace.clone().unwrap_or_else(|| "default".to_string()),
+                    pod_name: p.name.clone(),
+                    oom_killed,
+                    cpu_usage_m: p.cpu_usage_m,
+                    cpu_req_m: p.cpu_req_m,
+                    cpu_lim_m: p.cpu_lim_m,
+                    mem_usage_b: p.mem_usage_bytes,
+                    mem_req_b: p.mem_req_bytes,
+                    mem_lim_b: p.mem_lim_bytes,
+                    cpu_pct,
+                    mem_pct,
+                });
+            }
+        }
+        rows
     }
 
     pub fn render_view(
         &mut self,
         theme: &ThemePalette,
         window: &mut gpui::Window,
-        on_ns_change: impl Fn(Vec<String>, &mut gpui::Window, &mut gpui::App) + 'static,
+        on_action: impl Fn(ResourcesAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if let Some(nss) = self.pending_ns_emit.take() {
+            let oa = on_action.clone();
             window.defer(cx, move |w, cx| {
-                on_ns_change(nss, w, cx);
+                oa(ResourcesAction::NamespacesChanged(nss), w, cx);
             });
         }
 
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(44.0))
-            .px(px(12.0))
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .flex_shrink_0()
+        let header = window_header_bar(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(48.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .flex_shrink_0(),
+        )
             .child(
                 div()
                     .flex()
@@ -214,10 +538,7 @@ impl ResourcesOverviewView {
             );
 
         let mut body = div()
-            .id("res-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .w_full()
             .p(px(16.0))
             .flex()
             .flex_col()
@@ -299,27 +620,44 @@ impl ResourcesOverviewView {
                 }),
         );
 
-        // Workloads table
-        let mut filtered_pods: Vec<&ResourceItem> = self
-            .pods
-            .iter()
-            .filter(|p| match self.filter {
-                WorkloadFilter::NearLimit => p.cpu_lim_m.is_some() || p.mem_lim_bytes.is_some() || p.cpu_usage_m.is_some(),
-                WorkloadFilter::OverRequest => {
-                    let over_cpu = match (p.cpu_usage_m, p.cpu_req_m) {
-                        (Some(u), Some(r)) => u > r,
-                        _ => false,
-                    };
-                    let over_mem = match (p.mem_usage_bytes, p.mem_req_bytes) {
-                        (Some(u), Some(r)) => u > r,
-                        _ => false,
-                    };
-                    over_cpu || over_mem
-                }
-                WorkloadFilter::UnusedRequests => p.cpu_req_m.is_some() || p.mem_req_bytes.is_some(),
-            })
-            .collect();
-        filtered_pods.truncate(50);
+        // Workloads collapsible tree grouped by Context -> Namespace -> Pods (matching Aptakube)
+        let mut wl_rows = self.compute_workload_rows();
+        let sort_by = self.sort_by;
+        let sort_desc = self.sort_desc;
+        wl_rows.sort_by(|a, b| {
+            let va = match sort_by {
+                SortMetric::Cpu => a.cpu_pct.unwrap_or(-1.0),
+                SortMetric::Memory => a.mem_pct.unwrap_or(-1.0),
+            };
+            let vb = match sort_by {
+                SortMetric::Cpu => b.cpu_pct.unwrap_or(-1.0),
+                SortMetric::Memory => b.mem_pct.unwrap_or(-1.0),
+            };
+            let ord = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
+            if sort_desc { ord.reverse() } else { ord }
+        });
+
+        let show_ctx_group = self.contexts.len() > 1;
+        let mut tree: BTreeMap<String, BTreeMap<String, Vec<WorkloadRow>>> = BTreeMap::new();
+        for row in wl_rows {
+            tree.entry(row.context.clone())
+                .or_default()
+                .entry(row.namespace.clone())
+                .or_default()
+                .push(row);
+        }
+
+        let basis_hint = self.filter.basis_label();
+        let cpu_arrow = if self.sort_by == SortMetric::Cpu {
+            if self.sort_desc { " ↓" } else { " ↑" }
+        } else {
+            ""
+        };
+        let mem_arrow = if self.sort_by == SortMetric::Memory {
+            if self.sort_desc { " ↓" } else { " ↑" }
+        } else {
+            ""
+        };
 
         let mut wl_card = card_container(theme).flex().flex_col().overflow_hidden();
         wl_card = wl_card.child(
@@ -333,43 +671,244 @@ impl ResourcesOverviewView {
                 .text_size(px(11.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_subtle)
-                .child(div().flex_1().child("Pod"))
-                .child(div().w(px(120.0)).child("Namespace"))
-                .child(div().w(px(110.0)).text_right().child("CPU Usage / Req"))
-                .child(div().w(px(120.0)).text_right().child("Mem Usage / Req")),
+                .child(div().flex_1().child("Workload / Pod"))
+                .child(
+                    div()
+                        .id("wl-sort-cpu")
+                        .w(px(170.0))
+                        .text_right()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.text_default))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.sort_by == SortMetric::Cpu {
+                                this.sort_desc = !this.sort_desc;
+                            } else {
+                                this.sort_by = SortMetric::Cpu;
+                                this.sort_desc = true;
+                            }
+                            cx.notify();
+                        }))
+                        .child(format!("CPU ({basis_hint}){cpu_arrow}")),
+                )
+                .child(
+                    div()
+                        .id("wl-sort-mem")
+                        .w(px(180.0))
+                        .text_right()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.text_default))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.sort_by == SortMetric::Memory {
+                                this.sort_desc = !this.sort_desc;
+                            } else {
+                                this.sort_by = SortMetric::Memory;
+                                this.sort_desc = true;
+                            }
+                            cx.notify();
+                        }))
+                        .child(format!("Memory ({basis_hint}){mem_arrow}")),
+                ),
         );
 
-        if filtered_pods.is_empty() {
+        if tree.is_empty() {
             wl_card = wl_card.child(
-                div().p(px(18.0)).text_size(px(12.0)).text_color(theme.text_subtle).child("No pods match this utilization filter."),
+                div()
+                    .p(px(20.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_subtle)
+                    .child(format!("No pods match: {}.", self.filter.description(self.threshold_pct))),
             );
         } else {
-            for (i, p) in filtered_pods.iter().enumerate() {
-                let cpu_str = format!(
-                    "{} / {}",
-                    p.cpu_usage_m.map(format_cpu).unwrap_or_else(|| "–".into()),
-                    p.cpu_req_m.map(format_cpu).unwrap_or_else(|| "–".into()),
-                );
-                let mem_str = format!(
-                    "{} / {}",
-                    p.mem_usage_bytes.map(format_bytes).unwrap_or_else(|| "–".into()),
-                    p.mem_req_bytes.map(format_bytes).unwrap_or_else(|| "–".into()),
-                );
-                wl_card = wl_card.child(
-                    div()
-                        .id(("res-pod", i))
-                        .flex()
-                        .items_center()
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .border_b_1()
-                        .border_color(theme.border_subtle)
-                        .text_size(px(12.0))
-                        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(theme.text_default).child(p.name.clone()))
-                        .child(div().w(px(120.0)).overflow_hidden().text_ellipsis().text_color(theme.text_subtle).child(p.namespace.clone().unwrap_or_default()))
-                        .child(div().w(px(110.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_muted).child(cpu_str))
-                        .child(div().w(px(120.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_muted).child(mem_str)),
-                );
+            let mut row_idx = 0usize;
+            for (ctx_name, ns_map) in tree {
+                let ctx_key = format!("ctx:{ctx_name}");
+                let ctx_open = !self.collapsed_groups.contains(&ctx_key);
+                if show_ctx_group {
+                    let k_tog = ctx_key.clone();
+                    let ns_cnt = ns_map.len();
+                    wl_card = wl_card.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("wl-ctx-{ctx_name}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .bg(theme.bg_subtle)
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.collapsed_groups.remove(&k_tog) {
+                                    this.collapsed_groups.insert(k_tog.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                if ctx_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                                12.0,
+                                theme.icon_muted,
+                            ))
+                            .child(context_pill(&ctx_name, None, theme))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_subtle)
+                                    .child(format!("{ns_cnt} {}", if ns_cnt == 1 { "namespace" } else { "namespaces" })),
+                            ),
+                    );
+                }
+
+                if !show_ctx_group || ctx_open {
+                    for (ns_name, items) in ns_map {
+                        let ns_key = format!("ns:{ctx_name}:{ns_name}");
+                        let ns_open = !self.collapsed_groups.contains(&ns_key);
+                        let ns_tog = ns_key.clone();
+                        let pod_cnt = items.len();
+                        let indent = if show_ctx_group { 24.0 } else { 12.0 };
+                        wl_card = wl_card.child(
+                            div()
+                                .id(gpui::SharedString::from(format!("wl-ns-{ctx_name}-{ns_name}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .pl(px(indent))
+                                .pr(px(12.0))
+                                .py(px(6.0))
+                                .bg(theme.bg_default)
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.collapsed_groups.remove(&ns_tog) {
+                                        this.collapsed_groups.insert(ns_tog.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon_svg(
+                                    if ns_open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
+                                    11.5,
+                                    theme.icon_muted,
+                                ))
+                                .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_default).child(ns_name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_subtle)
+                                        .child(format!("{pod_cnt} {}", if pod_cnt == 1 { "pod" } else { "pods" })),
+                                ),
+                        );
+
+                        if ns_open {
+                            for p in items {
+                                let i = row_idx;
+                                row_idx += 1;
+                                let cpu_denom = match self.filter {
+                                    WorkloadFilter::NearLimit => p.cpu_lim_m,
+                                    _ => p.cpu_req_m,
+                                };
+                                let mem_denom = match self.filter {
+                                    WorkloadFilter::NearLimit => p.mem_lim_b,
+                                    _ => p.mem_req_b,
+                                };
+                                let cpu_str = format!(
+                                    "{} / {}{}",
+                                    p.cpu_usage_m.map(format_cpu).unwrap_or_else(|| "–".into()),
+                                    cpu_denom.map(format_cpu).unwrap_or_else(|| "–".into()),
+                                    p.cpu_pct.map(|v| format!(" ({:.0}%)", v)).unwrap_or_default(),
+                                );
+                                let mem_str = format!(
+                                    "{} / {}{}",
+                                    p.mem_usage_b.map(format_bytes).unwrap_or_else(|| "–".into()),
+                                    mem_denom.map(format_bytes).unwrap_or_else(|| "–".into()),
+                                    p.mem_pct.map(|v| format!(" ({:.0}%)", v)).unwrap_or_default(),
+                                );
+                                let oa_pod = on_action.clone();
+                                let c_open = p.context.clone();
+                                let ns_open_val = Some(p.namespace.clone());
+                                let nm_open = p.pod_name.clone();
+                                let cpu_color = pct_color(p.cpu_pct, self.filter, theme);
+                                let mem_color = pct_color(p.mem_pct, self.filter, theme);
+
+                                wl_card = wl_card.child(
+                                    div()
+                                        .id(("res-pod", i))
+                                        .flex()
+                                        .items_center()
+                                        .pl(px(indent + 18.0))
+                                        .pr(px(14.0))
+                                        .py(px(6.5))
+                                        .border_b_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_pod(
+                                                ResourcesAction::OpenPod {
+                                                    context: c_open.clone(),
+                                                    namespace: ns_open_val.clone(),
+                                                    name: nm_open.clone(),
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_default)
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .child(p.pod_name),
+                                                )
+                                                .when(p.oom_killed, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(0.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(theme.danger_bg_subtle)
+                                                            .border_1()
+                                                            .border_color(theme.danger_border_subtle)
+                                                            .text_size(px(10.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(theme.danger_text)
+                                                            .child("OOMKilled"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(170.0))
+                                                .text_right()
+                                                .font_family(crate::theme::MONO_FONT)
+                                                .text_size(px(11.0))
+                                                .text_color(cpu_color)
+                                                .child(cpu_str),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(180.0))
+                                                .text_right()
+                                                .font_family(crate::theme::MONO_FONT)
+                                                .text_size(px(11.0))
+                                                .text_color(mem_color)
+                                                .child(mem_str),
+                                        ),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -382,36 +921,79 @@ impl ResourcesOverviewView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_default).child("Workloads"))
+                    .flex_wrap()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
-                            .p(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(theme.bg_muted)
-                            .border_1()
-                            .border_color(theme.border_default)
-                            .children([
-                                (WorkloadFilter::NearLimit, "Near limit", "wl-f-lim"),
-                                (WorkloadFilter::OverRequest, "Over request", "wl-f-over"),
-                                (WorkloadFilter::UnusedRequests, "Unused requests", "wl-f-unused"),
-                            ].into_iter().map(|(f, label, id)| {
-                                let active = self.filter == f;
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_default).child("Workloads"))
+                            .child(div().text_size(px(11.5)).text_color(theme.text_subtle).child(self.filter.description(self.threshold_pct))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
                                 div()
-                                    .id(id)
-                                    .px(px(8.0))
-                                    .py(px(2.5))
-                                    .rounded(px(4.0))
-                                    .bg(if active { theme.bg_card } else { theme.transparent() })
-                                    .text_size(px(11.0))
-                                    .text_color(if active { theme.text_strong } else { theme.text_subtle })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.filter = f;
-                                        cx.notify();
-                                    }))
-                                    .child(label)
-                            })),
+                                    .flex()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_muted)
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .children(self.filter.thresholds().iter().copied().map(|th| {
+                                        let active = self.threshold_pct == th;
+                                        div()
+                                            .id(gpui::SharedString::from(format!("wl-th-{th}")))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(if active { theme.bg_card } else { theme.transparent() })
+                                            .text_size(px(11.0))
+                                            .font_family(crate::theme::MONO_FONT)
+                                            .text_color(if active { theme.text_strong } else { theme.text_subtle })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.threshold_pct = th;
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{th}%"))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_muted)
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .children([
+                                        (WorkloadFilter::NearLimit, "Near limit", "wl-f-lim"),
+                                        (WorkloadFilter::OverRequest, "Over request", "wl-f-over"),
+                                        (WorkloadFilter::UnusedRequests, "Unused requests", "wl-f-unused"),
+                                    ].into_iter().map(|(f, label, id)| {
+                                        let active = self.filter == f;
+                                        div()
+                                            .id(id)
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(px(4.0))
+                                            .bg(if active { theme.bg_card } else { theme.transparent() })
+                                            .text_size(px(11.0))
+                                            .text_color(if active { theme.text_strong } else { theme.text_subtle })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter = f;
+                                                this.threshold_pct = f.default_threshold();
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    })),
+                            ),
                     ),
             )
             .child(wl_card);
@@ -433,7 +1015,48 @@ impl ResourcesOverviewView {
                 });
             }))
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .id("res-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+}
+
+fn pct_color(pct: Option<f64>, filter: WorkloadFilter, theme: &ThemePalette) -> gpui::Hsla {
+    let Some(v) = pct else {
+        return theme.text_subtle;
+    };
+    match filter {
+        WorkloadFilter::NearLimit => {
+            if v >= 90.0 {
+                theme.danger_text
+            } else if v >= 75.0 {
+                theme.warning_text
+            } else {
+                theme.text_muted
+            }
+        }
+        WorkloadFilter::OverRequest => {
+            if v >= 150.0 {
+                theme.danger_text
+            } else if v >= 100.0 {
+                theme.warning_text
+            } else {
+                theme.text_muted
+            }
+        }
+        WorkloadFilter::UnusedRequests => {
+            if v <= 15.0 {
+                theme.info_text
+            } else {
+                theme.text_muted
+            }
+        }
     }
 }
 

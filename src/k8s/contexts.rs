@@ -1,3 +1,4 @@
+use crate::k8s::cache::ResourceStore;
 use anyhow::{Context, Result, anyhow};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Client, Config};
@@ -10,6 +11,8 @@ pub enum ClusterProvider {
     Eks,
     Gke,
     Aks,
+    DigitalOcean,
+    Oracle,
     OrbStack,
     Minikube,
     DockerDesktop,
@@ -20,33 +23,20 @@ pub enum ClusterProvider {
 }
 
 impl ClusterProvider {
-    pub fn label(self) -> &'static str {
+    pub fn icon_path(self) -> &'static str {
         match self {
-            ClusterProvider::Eks => "AWS EKS",
-            ClusterProvider::Gke => "Google GKE",
-            ClusterProvider::Aks => "Azure AKS",
-            ClusterProvider::OrbStack => "OrbStack",
-            ClusterProvider::Minikube => "minikube",
-            ClusterProvider::DockerDesktop => "Docker Desktop",
-            ClusterProvider::Kind => "kind",
-            ClusterProvider::K3s => "k3s",
-            ClusterProvider::Aliyun => "Alibaba ACK",
-            ClusterProvider::Generic => "Kubernetes",
-        }
-    }
-
-    pub fn short_badge(self) -> &'static str {
-        match self {
-            ClusterProvider::Eks => "EKS",
-            ClusterProvider::Gke => "GKE",
-            ClusterProvider::Aks => "AKS",
-            ClusterProvider::OrbStack => "ORB",
-            ClusterProvider::Minikube => "MNK",
-            ClusterProvider::DockerDesktop => "DKR",
-            ClusterProvider::Kind => "KND",
-            ClusterProvider::K3s => "K3S",
-            ClusterProvider::Aliyun => "ACK",
-            ClusterProvider::Generic => "K8S",
+            ClusterProvider::Eks => "icons/provider-aws.svg",
+            ClusterProvider::Gke => "icons/provider-gcp.svg",
+            ClusterProvider::Aks => "icons/provider-azure.svg",
+            ClusterProvider::DigitalOcean => "icons/provider-do.svg",
+            ClusterProvider::Oracle => "icons/provider-oracle.svg",
+            ClusterProvider::OrbStack => "icons/provider-orbstack.svg",
+            ClusterProvider::Minikube => "icons/provider-minikube.svg",
+            ClusterProvider::DockerDesktop => "icons/provider-docker.svg",
+            ClusterProvider::Kind
+            | ClusterProvider::K3s
+            | ClusterProvider::Aliyun
+            | ClusterProvider::Generic => "icons/kubernetes.svg",
         }
     }
 }
@@ -55,14 +45,82 @@ impl ClusterProvider {
 pub struct KubeContextInfo {
     pub name: String,
     pub cluster: String,
-    pub server: String,
     pub server_host: String,
-    pub user: String,
-    pub default_namespace: String,
     pub source_file: PathBuf,
     pub provider: ClusterProvider,
-    pub is_current: bool,
-    pub version: Option<String>,
+}
+
+impl KubeContextInfo {
+    /// Primary label matching Aptakube's `Fu(e)`: alias if set, else context name.
+    pub fn display_title(&self, alias: Option<&str>) -> String {
+        if let Some(a) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+            a.to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// Secondary subtitle matching Aptakube's `Iu(e)` / `Pu(e)`:
+    /// If alias is set, shows original context name; otherwise formats EKS/GKE/AKS as `<cluster> · <region>`.
+    pub fn display_subtitle(&self, alias: Option<&str>) -> String {
+        if alias.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            return self.name.clone();
+        }
+        format_cluster_subtitle(&self.name, &self.cluster, &self.server_host)
+    }
+}
+
+pub fn format_cluster_subtitle(name: &str, cluster: &str, server_host: &str) -> String {
+    for candidate in [name, cluster] {
+        // arn:aws(-...):eks:<region>:<account>:cluster/<cluster-name>
+        if let Some(rest) = candidate.strip_prefix("arn:aws") {
+            if let Some(after_eks) = rest.split(":eks:").nth(1) {
+                let parts: Vec<&str> = after_eks.split(':').collect();
+                if parts.len() >= 3 {
+                    let region = parts[0];
+                    if let Some(cname) = parts[2].strip_prefix("cluster/") {
+                        return format!("{cname} · {region}");
+                    }
+                }
+            }
+        }
+        // <name>.<region>.eksctl.io
+        if let Some(prefix) = candidate.strip_suffix(".eksctl.io") {
+            let parts: Vec<&str> = prefix.split('.').collect();
+            if parts.len() == 2 {
+                return format!("{} · {}", parts[0], parts[1]);
+            }
+        }
+        // gke_<project>_<region>_<cluster>
+        if let Some(rest) = candidate.strip_prefix("gke_") {
+            let parts: Vec<&str> = rest.splitn(3, '_').collect();
+            if parts.len() == 3 {
+                return format!("{} · {}", parts[2], parts[1]);
+            }
+        }
+    }
+    let host_only = server_host.split(':').next().unwrap_or(server_host);
+    // .<region>.azmk8s.<tld>
+    if let Some(pos) = host_only.find(".azmk8s.") {
+        if let Some(region) = host_only[..pos].rsplit('.').next() {
+            if !region.is_empty() {
+                return format!("{cluster} · {region}");
+            }
+        }
+    }
+    // .<region>.eks.amazonaws.com
+    if let Some(before) = host_only.strip_suffix(".eks.amazonaws.com") {
+        if let Some(region) = before.rsplit('.').next() {
+            if !region.is_empty() {
+                return format!("{cluster} · {region}");
+            }
+        }
+    }
+    if !cluster.is_empty() {
+        cluster.to_string()
+    } else {
+        server_host.to_string()
+    }
 }
 
 pub fn discover_kubeconfig_paths(custom: Option<&[String]>) -> Vec<PathBuf> {
@@ -103,17 +161,21 @@ pub fn detect_provider(ctx_name: &str, cluster_name: &str, server: &str, exec_cm
         server.to_lowercase(),
         exec_cmd.unwrap_or("").to_lowercase()
     );
-    if hay.contains("eks") || hay.contains("amazonaws.com") {
+    if hay.contains("eks.amazonaws.com") || hay.contains(":eks:") || hay.contains("eksctl.io") || hay.contains("eks") {
         ClusterProvider::Eks
     } else if hay.contains("gke") || hay.contains("gke-gcloud-auth") || hay.contains("googleapis.com") {
         ClusterProvider::Gke
-    } else if hay.contains("azmk8s.io") || hay.contains("aks") || hay.contains("kubelogin") {
+    } else if hay.contains("azmk8s.io") || hay.contains("azmk8s.") || hay.contains("aks") || hay.contains("kubelogin") {
         ClusterProvider::Aks
+    } else if hay.contains("k8s.ondigitalocean.com") || hay.contains("digitalocean") {
+        ClusterProvider::DigitalOcean
+    } else if exec_cmd.map(|c| c.eq_ignore_ascii_case("oci")).unwrap_or(false) || hay.contains("oraclecloud.com") {
+        ClusterProvider::Oracle
     } else if hay.contains("orbstack") || hay.contains("orb.local") {
         ClusterProvider::OrbStack
     } else if hay.contains("minikube") {
         ClusterProvider::Minikube
-    } else if hay.contains("docker-desktop") || hay.contains("docker-for-desktop") {
+    } else if hay.contains("docker-desktop") || hay.contains("docker-for-desktop") || hay.contains("kubernetes.docker.internal") {
         ClusterProvider::DockerDesktop
     } else if hay.contains("kind-") || hay.contains("kind") {
         ClusterProvider::Kind
@@ -133,18 +195,21 @@ pub fn extract_server_host(server: &str) -> String {
     s.split('/').next().unwrap_or(s).to_string()
 }
 
-pub fn load_contexts(custom_paths: Option<&[String]>) -> Vec<KubeContextInfo> {
+pub fn load_contexts_with_duplicates(custom_paths: Option<&[String]>) -> (Vec<KubeContextInfo>, Vec<String>) {
     let paths = discover_kubeconfig_paths(custom_paths);
     let mut result = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut duplicates = Vec::new();
 
     for path in paths {
         let Ok(kubeconfig) = Kubeconfig::read_from(&path) else {
             continue;
         };
-        let current = kubeconfig.current_context.as_deref().unwrap_or("");
         for named_ctx in &kubeconfig.contexts {
             if !seen.insert(named_ctx.name.clone()) {
+                if !duplicates.contains(&named_ctx.name) {
+                    duplicates.push(named_ctx.name.clone());
+                }
                 continue;
             }
             let Some(ctx_obj) = &named_ctx.context else {
@@ -152,11 +217,6 @@ pub fn load_contexts(custom_paths: Option<&[String]>) -> Vec<KubeContextInfo> {
             };
             let cluster_name = ctx_obj.cluster.clone();
             let user_name = ctx_obj.user.clone().unwrap_or_default();
-            let default_ns = ctx_obj
-                .namespace
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "default".to_string());
 
             let server = kubeconfig
                 .clusters
@@ -180,25 +240,20 @@ pub fn load_contexts(custom_paths: Option<&[String]>) -> Vec<KubeContextInfo> {
             result.push(KubeContextInfo {
                 name: named_ctx.name.clone(),
                 cluster: cluster_name,
-                server,
                 server_host,
-                user: user_name,
-                default_namespace: default_ns,
                 source_file: path.clone(),
                 provider,
-                is_current: named_ctx.name == current,
-                version: None,
             });
         }
     }
-    result
+    (result, duplicates)
 }
 
 #[derive(Clone, Default)]
 pub struct ClusterPool {
     clients: Arc<RwLock<HashMap<String, Client>>>,
-    versions: Arc<RwLock<HashMap<String, String>>>,
     context_files: Arc<RwLock<HashMap<String, PathBuf>>>,
+    store: Arc<ResourceStore>,
 }
 
 impl ClusterPool {
@@ -209,9 +264,13 @@ impl ClusterPool {
         }
         Self {
             clients: Arc::new(RwLock::new(HashMap::new())),
-            versions: Arc::new(RwLock::new(HashMap::new())),
             context_files: Arc::new(RwLock::new(map)),
+            store: ResourceStore::new(),
         }
+    }
+
+    pub fn store(&self) -> &Arc<ResourceStore> {
+        &self.store
     }
 
     pub fn update_contexts(&self, contexts: &[KubeContextInfo]) {
@@ -220,16 +279,6 @@ impl ClusterPool {
             for c in contexts {
                 map.insert(c.name.clone(), c.source_file.clone());
             }
-        }
-    }
-
-    pub fn cached_version(&self, context: &str) -> Option<String> {
-        self.versions.read().ok()?.get(context).cloned()
-    }
-
-    pub fn invalidate(&self, context: &str) {
-        if let Ok(mut clients) = self.clients.write() {
-            clients.remove(context);
         }
     }
 
@@ -275,16 +324,6 @@ impl ClusterPool {
         }
         Ok(client)
     }
-
-    pub async fn fetch_version(&self, context: &str) -> Result<String> {
-        let client = self.client_for(context).await?;
-        let info = client.apiserver_version().await?;
-        let ver = info.git_version;
-        if let Ok(mut versions) = self.versions.write() {
-            versions.insert(context.to_string(), ver.clone());
-        }
-        Ok(ver)
-    }
 }
 
 #[cfg(test)]
@@ -324,6 +363,22 @@ mod tests {
         assert_eq!(
             extract_server_host("http://localhost:8080"),
             "localhost:8080"
+        );
+    }
+
+    #[test]
+    fn test_format_cluster_subtitle() {
+        assert_eq!(
+            format_cluster_subtitle("arn:aws:eks:us-east-1:123456:cluster/prod-eks", "prod", "https://abc.eks.amazonaws.com"),
+            "prod-eks · us-east-1"
+        );
+        assert_eq!(
+            format_cluster_subtitle("gke_myproj_us-central1_cluster-a", "gke_myproj_us-central1_cluster-a", "1.2.3.4"),
+            "cluster-a · us-central1"
+        );
+        assert_eq!(
+            format_cluster_subtitle("my-aks", "my-aks", "my-aks-dns.eastus.azmk8s.io:443"),
+            "my-aks · eastus"
         );
     }
 }

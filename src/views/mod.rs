@@ -1,4 +1,5 @@
 pub mod app;
+pub mod compare;
 pub mod explorer;
 pub mod health;
 pub mod home;
