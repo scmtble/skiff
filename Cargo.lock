@@ -5366,6 +5366,7 @@ dependencies = [
  "kube",
  "open",
  "portable-pty",
+ "regex",
  "reqwest",
  "ring",
  "rustls",

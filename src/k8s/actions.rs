@@ -1,19 +1,27 @@
 use crate::k8s::contexts::ClusterPool;
-use crate::k8s::resources::{ResourceItem, ResourceSpec, find_spec_by_kind};
+use crate::k8s::resources::{ResourceSpec, find_spec_by_kind};
 use crate::k8s::runtime;
 use anyhow::{Context, Result, anyhow};
 use async_channel::Sender;
 use chrono::Utc;
 use futures::{AsyncBufReadExt, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, DynamicObject, LogParams, Patch, PatchParams, PostParams};
 use serde_json::{Value, json};
 use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone)]
 pub enum LogEvent {
-    Line(String),
-    Error(String),
+    Line {
+        pod: String,
+        container: String,
+        line: String,
+    },
+    Error {
+        pod: String,
+        container: String,
+        message: String,
+    },
     Ended,
 }
 
@@ -22,7 +30,6 @@ pub struct PodFileEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: String,
-    pub perms: String,
     pub modified: String,
 }
 
@@ -128,6 +135,38 @@ pub async fn set_node_unschedulable(
     ar.plural = "nodes".to_string();
     let api: Api<DynamicObject> = Api::all_with(client, &ar);
     let patch = json!({ "spec": { "unschedulable": unschedulable } });
+    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
+pub async fn trigger_reconcile(
+    pool: &ClusterPool,
+    context: &str,
+    spec: &ResourceSpec,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<()> {
+    let client = pool.client_for(context).await?;
+    let ar = spec.api_resource();
+    let api: Api<DynamicObject> = if spec.namespaced {
+        Api::namespaced_with(client, namespace.unwrap_or("default"), &ar)
+    } else {
+        Api::all_with(client, &ar)
+    };
+    let now = Utc::now().to_rfc3339();
+    let ts = Utc::now().timestamp().to_string();
+    let patch = match (spec.group.as_str(), spec.kind.as_str()) {
+        ("argoproj.io", "Application") => json!({
+            "metadata": { "annotations": { "argocd.argoproj.io/refresh": "normal" } }
+        }),
+        ("external-secrets.io", "ExternalSecret") => json!({
+            "metadata": { "annotations": { "force-sync": ts } }
+        }),
+        _ => json!({
+            "metadata": { "annotations": { "reconcile.fluxcd.io/requestedAt": now } }
+        }),
+    };
     api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
         .await?;
     Ok(())
@@ -239,105 +278,54 @@ pub async fn apply_yaml(pool: &ClusterPool, context: &str, yaml_text: &str) -> R
     Ok(applied)
 }
 
-pub async fn fetch_events_for_object(
-    pool: &ClusterPool,
-    context: &str,
-    namespace: Option<&str>,
-    name: &str,
-) -> Result<Vec<ResourceItem>> {
-    let client = pool.client_for(context).await?;
-    let gvk = kube::core::GroupVersionKind::gvk("events.k8s.io", "v1", "Event");
-    let mut ar = kube::api::ApiResource::from_gvk(&gvk);
-    ar.plural = "events".to_string();
-    let api: Api<DynamicObject> = match namespace {
-        Some(ns) if !ns.is_empty() => Api::namespaced_with(client, ns, &ar),
-        _ => Api::all_with(client, &ar),
-    };
-    let lp = ListParams::default().fields(&format!("regarding.name={name}"));
-    let ev_spec = ResourceSpec {
-        path: "events.k8s.io/v1/Event".to_string(),
-        group: "events.k8s.io".to_string(),
-        version: "v1".to_string(),
-        kind: "Event".to_string(),
-        plural: "events".to_string(),
-        title: "Events".to_string(),
-        namespaced: true,
-        is_helm_virtual: false,
-        shortcut: None,
-    };
-    let list = api.list(&lp).await?;
-    let mut items = Vec::new();
-    for obj in list.items {
-        if let Ok(val) = serde_json::to_value(&obj) {
-            items.push(ResourceItem::from_json(context, &ev_spec, val));
-        }
-    }
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(items)
-}
-
-pub async fn fetch_pods_matching_selector(
-    pool: &ClusterPool,
-    context: &str,
-    namespace: &str,
-    selector: &str,
-) -> Result<Vec<ResourceItem>> {
-    let client = pool.client_for(context).await?;
-    let pod_spec = ResourceSpec {
-        path: "v1/Pod".to_string(),
-        group: String::new(),
-        version: "v1".to_string(),
-        kind: "Pod".to_string(),
-        plural: "pods".to_string(),
-        title: "Pods".to_string(),
-        namespaced: true,
-        is_helm_virtual: false,
-        shortcut: None,
-    };
-    let ar = pod_spec.api_resource();
-    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &ar);
-    let lp = ListParams::default().labels(selector);
-    let list = api.list(&lp).await?;
-    let mut items = Vec::new();
-    for obj in list.items {
-        if let Ok(val) = serde_json::to_value(&obj) {
-            items.push(ResourceItem::from_json(context, &pod_spec, val));
-        }
-    }
-    Ok(items)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn stream_pod_logs(
     pool: ClusterPool,
     context: String,
     namespace: String,
     pod_name: String,
     container: Option<String>,
-    tail_lines: i64,
-    timestamps: bool,
+    tail_lines: Option<i64>,
+    since_seconds: Option<i64>,
+    previous: bool,
     follow: bool,
     tx: Sender<LogEvent>,
 ) -> AbortHandle {
     runtime::spawn(async move {
+        let ctr_label = container.clone().unwrap_or_default();
         let client = match pool.client_for(&context).await {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.send(LogEvent::Error(e.to_string())).await;
+                let _ = tx
+                    .send(LogEvent::Error {
+                        pod: pod_name,
+                        container: ctr_label,
+                        message: e.to_string(),
+                    })
+                    .await;
                 return;
             }
         };
         let pods: Api<Pod> = Api::namespaced(client, &namespace);
         let lp = LogParams {
             container,
-            follow,
-            tail_lines: Some(tail_lines),
-            timestamps,
+            follow: follow && !previous,
+            previous,
+            tail_lines,
+            since_seconds,
+            timestamps: true,
             ..Default::default()
         };
         let stream = match pods.log_stream(&pod_name, &lp).await {
             Ok(s) => s,
             Err(e) => {
-                let _ = tx.send(LogEvent::Error(e.to_string())).await;
+                let _ = tx
+                    .send(LogEvent::Error {
+                        pod: pod_name,
+                        container: ctr_label,
+                        message: e.to_string(),
+                    })
+                    .await;
                 return;
             }
         };
@@ -345,12 +333,26 @@ pub fn stream_pod_logs(
         while let Some(res) = lines.next().await {
             match res {
                 Ok(line) => {
-                    if tx.send(LogEvent::Line(line)).await.is_err() {
+                    if tx
+                        .send(LogEvent::Line {
+                            pod: pod_name.clone(),
+                            container: ctr_label.clone(),
+                            line,
+                        })
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(LogEvent::Error(e.to_string())).await;
+                    let _ = tx
+                        .send(LogEvent::Error {
+                            pod: pod_name.clone(),
+                            container: ctr_label.clone(),
+                            message: e.to_string(),
+                        })
+                        .await;
                     break;
                 }
             }
@@ -396,7 +398,6 @@ pub async fn list_pod_files(
             is_dir: perms.starts_with('d'),
             name,
             size,
-            perms,
             modified,
         });
     }

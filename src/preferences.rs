@@ -19,14 +19,6 @@ impl InitialView {
             InitialView::Pods => "v1/Pod",
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            InitialView::Health => "Health",
-            InitialView::Deployments => "Deployments",
-            InitialView::Pods => "Pods",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -34,15 +26,6 @@ pub enum StartupBehaviour {
     #[default]
     ContextSelector,
     PreviousContext,
-}
-
-impl StartupBehaviour {
-    pub fn label(self) -> &'static str {
-        match self {
-            StartupBehaviour::ContextSelector => "Context Selector",
-            StartupBehaviour::PreviousContext => "Previous Context",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -70,11 +53,59 @@ fn default_log_font_family() -> String {
     crate::theme::MONO_FONT.to_string()
 }
 
+impl LogViewerPrefs {
+    pub fn effective_font_family(&self) -> &str {
+        let trimmed = self.font_family.trim();
+        if trimmed.is_empty() {
+            crate::theme::MONO_FONT
+        } else {
+            trimmed
+        }
+    }
+}
+
 impl Default for LogViewerPrefs {
     fn default() -> Self {
         Self {
             font_size: default_log_font_size(),
             font_family: default_log_font_family(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalPrefs {
+    #[serde(default = "default_terminal_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_terminal_font_family")]
+    pub font_family: String,
+}
+
+fn default_terminal_font_size() -> f32 {
+    12.0
+}
+
+fn default_terminal_font_family() -> String {
+    crate::theme::MONO_FONT.to_string()
+}
+
+impl TerminalPrefs {
+    pub fn effective_font_family(&self) -> &str {
+        let trimmed = self.font_family.trim();
+        if trimmed.is_empty() {
+            crate::theme::MONO_FONT
+        } else {
+            trimmed
+        }
+    }
+}
+
+impl Default for TerminalPrefs {
+    fn default() -> Self {
+        Self {
+            font_size: default_terminal_font_size(),
+            font_family: default_terminal_font_family(),
         }
     }
 }
@@ -124,6 +155,8 @@ pub struct Preferences {
     #[serde(default, alias = "logViewer")]
     pub log_viewer: LogViewerPrefs,
     #[serde(default)]
+    pub terminal: TerminalPrefs,
+    #[serde(default)]
     pub kubeconfigs: Option<Vec<String>>,
     #[serde(default)]
     pub contexts: HashMap<String, ContextPreference>,
@@ -145,6 +178,8 @@ pub struct Preferences {
     pub skipped_version: Option<String>,
     #[serde(default)]
     pub update_feed_url: Option<String>,
+    #[serde(default)]
+    pub column_widths: HashMap<String, HashMap<String, f32>>,
 }
 
 fn default_grid_columns() -> usize {
@@ -162,6 +197,7 @@ impl Default for Preferences {
             initial_view: InitialView::Health,
             startup_behaviour: StartupBehaviour::ContextSelector,
             log_viewer: LogViewerPrefs::default(),
+            terminal: TerminalPrefs::default(),
             kubeconfigs: None,
             contexts: HashMap::new(),
             workspaces: Vec::new(),
@@ -173,6 +209,7 @@ impl Default for Preferences {
             auto_check_updates: true,
             skipped_version: None,
             update_feed_url: None,
+            column_widths: HashMap::new(),
         }
     }
 }
@@ -235,6 +272,14 @@ impl Preferences {
                         }
                         if let Some(ff) = lv.get("fontFamily").and_then(|v| v.as_str()) {
                             prefs.log_viewer.font_family = ff.to_string();
+                        }
+                    }
+                    if let Some(tm) = val.get("terminal") {
+                        if let Some(fs) = tm.get("fontSize").and_then(|v| v.as_f64()) {
+                            prefs.terminal.font_size = fs as f32;
+                        }
+                        if let Some(ff) = tm.get("fontFamily").and_then(|v| v.as_str()) {
+                            prefs.terminal.font_family = ff.to_string();
                         }
                     }
                     if let Some(ws) = val.get("workspaces").and_then(|v| v.as_array()) {

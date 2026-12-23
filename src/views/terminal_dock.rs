@@ -1,4 +1,5 @@
 use crate::k8s::terminal::{TerminalSession, TerminalTarget};
+use crate::preferences::TerminalPrefs;
 use crate::theme::ThemePalette;
 use crate::ui::ansi::vt100_color_to_hsla;
 use crate::ui::components::{btn_ghost, icon_svg};
@@ -6,14 +7,12 @@ use async_channel::Receiver;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    canvas, div, font, prelude::*, px,
+    SharedString, canvas, div, font, prelude::*, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const TERM_FONT_SIZE_PX: f32 = 12.0;
-const TERM_ROW_HEIGHT_PX: f32 = 16.0;
 const TERM_PAD_X_PX: f32 = 10.0;
 const TERM_PAD_Y_PX: f32 = 6.0;
 
@@ -44,6 +43,8 @@ pub struct TerminalDock {
     wake_tx: async_channel::Sender<()>,
     _wake_task: gpui::Task<()>,
     pub theme: ThemePalette,
+    font_size: f32,
+    font_family: String,
     pub active_port_forwards: usize,
     pub connected_clusters: usize,
     pub available_update_version: Option<String>,
@@ -53,7 +54,7 @@ pub struct TerminalDock {
 impl EventEmitter<TerminalDockEvent> for TerminalDock {}
 
 impl TerminalDock {
-    pub fn new(theme: ThemePalette, cx: &mut Context<Self>) -> Self {
+    pub fn new(theme: ThemePalette, prefs: &TerminalPrefs, cx: &mut Context<Self>) -> Self {
         let (wake_tx, wake_rx): (async_channel::Sender<()>, Receiver<()>) = async_channel::unbounded();
         let wake_task = cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
@@ -87,6 +88,8 @@ impl TerminalDock {
             wake_tx,
             _wake_task: wake_task,
             theme,
+            font_size: prefs.font_size.clamp(10.0, 24.0),
+            font_family: prefs.font_family.clone(),
             active_port_forwards: 0,
             connected_clusters: 0,
             available_update_version: None,
@@ -94,15 +97,45 @@ impl TerminalDock {
         }
     }
 
-    pub fn is_expanded(&self) -> bool {
-        self.expanded
+    fn effective_font_family(&self) -> &str {
+        let trimmed = self.font_family.trim();
+        if trimmed.is_empty() {
+            crate::theme::MONO_FONT
+        } else {
+            trimmed
+        }
+    }
+
+    fn row_height_px(&self) -> f32 {
+        (self.font_size * 1.35).round().max(14.0)
+    }
+
+    pub fn update_font(
+        &mut self,
+        font_size: f32,
+        font_family: String,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.font_size = font_size.clamp(10.0, 24.0);
+        self.font_family = font_family;
+        let (rows, cols) = self.compute_grid(window);
+        if rows != self.last_rows || cols != self.last_cols {
+            self.last_rows = rows;
+            self.last_cols = cols;
+            for s in &self.sessions {
+                s.resize(rows, cols);
+            }
+        }
+        cx.notify();
     }
 
     fn measure_cell_width(&mut self, window: &gpui::Window) -> f32 {
-        let font_id = window.text_system().resolve_font(&font(crate::theme::MONO_FONT));
+        let fam = self.effective_font_family().to_string();
+        let font_id = window.text_system().resolve_font(&font(fam));
         if let Ok(sz) = window
             .text_system()
-            .advance(font_id, px(TERM_FONT_SIZE_PX), 'M')
+            .advance(font_id, px(self.font_size), 'M')
         {
             let w = f32::from(sz.width);
             if w > 3.0 && w < 30.0 {
@@ -114,7 +147,8 @@ impl TerminalDock {
 
     fn compute_grid(&mut self, window: &gpui::Window) -> (u16, u16) {
         let cw = self.measure_cell_width(window);
-        let rows = ((self.height_px - 44.0) / TERM_ROW_HEIGHT_PX)
+        let row_h = self.row_height_px();
+        let rows = ((self.height_px - 44.0) / row_h)
             .floor()
             .max(6.0) as u16;
         let vw = f32::from(window.viewport_size().width);
@@ -166,7 +200,7 @@ impl TerminalDock {
         }
         let rel_x = (f32::from(pos.x) - f32::from(bounds.origin.x) - TERM_PAD_X_PX).max(0.0);
         let rel_y = (f32::from(pos.y) - f32::from(bounds.origin.y) - TERM_PAD_Y_PX).max(0.0);
-        let row = ((rel_y / TERM_ROW_HEIGHT_PX).floor() as usize).min(snap.rows as usize - 1);
+        let row = ((rel_y / self.row_height_px()).floor() as usize).min(snap.rows as usize - 1);
         let col = ((rel_x / self.cell_width_px.max(4.0)).floor() as usize).min(snap.cols as usize - 1);
         Some((row, col))
     }
@@ -541,7 +575,7 @@ impl Render for TerminalDock {
                 }
             }
         }
-        let total_h = if show_body { self.height_px } else { 28.0 };
+        let total_h = if show_body { self.height_px } else { 30.0 };
 
         let mut root = div()
             .flex()
@@ -642,7 +676,7 @@ impl Render for TerminalDock {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(28.0))
+            .h(px(30.0))
             .px(px(8.0))
             .flex_shrink_0()
             .child(
@@ -654,15 +688,15 @@ impl Render for TerminalDock {
                     .min_w_0()
                     .child(
                         btn_ghost("term-toggle-btn", &theme)
-                            .h(px(22.0))
+                            .h(px(24.0))
                             .px(px(6.0))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let _ = this.toggle(None, window, cx);
                             }))
-                            .child(icon_svg("icons/terminal.svg", 13.0, theme.icon_muted))
+                            .child(icon_svg("icons/terminal.svg", 14.0, theme.icon_muted))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .text_color(theme.text_subtle)
                                     .child("Terminal"),
                             ),
@@ -801,6 +835,10 @@ impl Render for TerminalDock {
                 .absolute()
                 .inset_0();
 
+                let term_font_fam = SharedString::from(self.effective_font_family().to_string());
+                let term_font_sz = self.font_size;
+                let term_row_h = self.row_height_px();
+
                 let mut screen_el = div()
                     .id("terminal-screen")
                     .relative()
@@ -813,9 +851,9 @@ impl Render for TerminalDock {
                     .bg(theme.terminal_bg)
                     .px(px(TERM_PAD_X_PX))
                     .py(px(TERM_PAD_Y_PX))
-                    .font_family(crate::theme::MONO_FONT)
-                    .text_size(px(TERM_FONT_SIZE_PX))
-                    .line_height(px(TERM_ROW_HEIGHT_PX))
+                    .font_family(term_font_fam)
+                    .text_size(px(term_font_sz))
+                    .line_height(px(term_row_h))
                     .cursor(CursorStyle::IBeam)
                     .track_focus(&self.focus_handle)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_screen_mouse_down))
@@ -834,7 +872,7 @@ impl Render for TerminalDock {
                     let mut row_div = div()
                         .flex()
                         .items_center()
-                        .h(px(TERM_ROW_HEIGHT_PX))
+                        .h(px(term_row_h))
                         .whitespace_nowrap();
                     let mut run_text = String::new();
                     let mut run_fg = theme.terminal_fg;
@@ -910,8 +948,8 @@ impl Render for TerminalDock {
                         .bg(theme.terminal_bg)
                         .p(px(12.0))
                         .gap(px(6.0))
-                        .font_family(crate::theme::MONO_FONT)
-                        .text_size(px(12.0))
+                        .font_family(SharedString::from(self.effective_font_family().to_string()))
+                        .text_size(px(self.font_size))
                         .child(
                             div()
                                 .text_color(theme.danger_text)

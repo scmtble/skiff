@@ -1,155 +1,20 @@
 use crate::k8s::contexts::ClusterPool;
 use crate::k8s::resources::{CrdSpec, ResourceItem, ResourceSpec, parse_cpu_millicores, parse_memory_bytes};
-use crate::k8s::runtime;
-use async_channel::Sender;
-use futures::StreamExt;
 use kube::api::{Api, DynamicObject, ListParams};
 use kube::core::GroupVersionKind;
-use kube::runtime::watcher::{Config as WatcherConfig, Event as WatchEvent, watcher};
 use serde_json::Value;
 use std::collections::HashMap;
-use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone)]
 pub struct NodeMetric {
-    pub name: String,
     pub cpu_m: f64,
     pub mem_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct PodMetric {
-    pub namespace: String,
-    pub name: String,
     pub cpu_m: f64,
     pub mem_bytes: u64,
-}
-
-#[derive(Debug, Clone)]
-pub enum WatchUpdate {
-    Loading {
-        context: String,
-    },
-    Snapshot {
-        context: String,
-        items: Vec<ResourceItem>,
-    },
-    Upsert {
-        context: String,
-        item: ResourceItem,
-    },
-    Delete {
-        context: String,
-        uid: String,
-    },
-    Error {
-        context: String,
-        message: String,
-    },
-}
-
-pub fn start_resource_watch(
-    pool: ClusterPool,
-    contexts: Vec<String>,
-    namespaces: Vec<String>,
-    spec: ResourceSpec,
-    tx: Sender<WatchUpdate>,
-) -> Vec<AbortHandle> {
-    let mut handles = Vec::new();
-    for ctx in contexts {
-        let pool = pool.clone();
-        let namespaces = namespaces.clone();
-        let spec = spec.clone();
-        let tx = tx.clone();
-        let handle = runtime::spawn(async move {
-            let _ = tx.send(WatchUpdate::Loading { context: ctx.clone() }).await;
-            let client = match pool.client_for(&ctx).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx
-                        .send(WatchUpdate::Error {
-                            context: ctx,
-                            message: e.to_string(),
-                        })
-                        .await;
-                    return;
-                }
-            };
-
-            let ar = spec.api_resource();
-            let mut wc = WatcherConfig::default();
-            if spec.is_helm_virtual {
-                wc = wc.labels("owner=helm");
-            }
-
-            // If specific single namespace selected and resource is namespaced, scope watch directly.
-            // Otherwise watch cluster-wide and filter client-side when multiple namespaces are selected.
-            let api: Api<DynamicObject> = if spec.namespaced && namespaces.len() == 1 {
-                Api::namespaced_with(client, &namespaces[0], &ar)
-            } else {
-                Api::all_with(client, &ar)
-            };
-
-            let mut stream = Box::pin(watcher(api, wc));
-            let mut init_buf: Vec<ResourceItem> = Vec::new();
-            let mut in_init = false;
-            while let Some(ev) = stream.next().await {
-                match ev {
-                    Ok(WatchEvent::Init) => {
-                        in_init = true;
-                        init_buf.clear();
-                    }
-                    Ok(WatchEvent::InitApply(obj)) => {
-                        if let Ok(val) = serde_json::to_value(&obj) {
-                            let item = ResourceItem::from_json(&ctx, &spec, val);
-                            if matches_ns(&item, &namespaces, spec.namespaced) {
-                                if in_init {
-                                    init_buf.push(item);
-                                } else {
-                                    let _ = tx.send(WatchUpdate::Upsert { context: ctx.clone(), item }).await;
-                                }
-                            }
-                        }
-                    }
-                    Ok(WatchEvent::InitDone) => {
-                        in_init = false;
-                        let items = std::mem::take(&mut init_buf);
-                        let _ = tx
-                            .send(WatchUpdate::Snapshot {
-                                context: ctx.clone(),
-                                items,
-                            })
-                            .await;
-                    }
-                    Ok(WatchEvent::Apply(obj)) => {
-                        if let Ok(val) = serde_json::to_value(&obj) {
-                            let item = ResourceItem::from_json(&ctx, &spec, val);
-                            if matches_ns(&item, &namespaces, spec.namespaced) {
-                                let _ = tx.send(WatchUpdate::Upsert { context: ctx.clone(), item }).await;
-                            }
-                        }
-                    }
-                    Ok(WatchEvent::Delete(obj)) => {
-                        let uid = obj.metadata.uid.unwrap_or_default();
-                        if !uid.is_empty() {
-                            let _ = tx.send(WatchUpdate::Delete { context: ctx.clone(), uid }).await;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx
-                            .send(WatchUpdate::Error {
-                                context: ctx.clone(),
-                                message: e.to_string(),
-                            })
-                            .await;
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    }
-                }
-            }
-        });
-        handles.push(handle.abort_handle());
-    }
-    handles
 }
 
 fn matches_ns(item: &ResourceItem, namespaces: &[String], is_namespaced: bool) -> bool {
@@ -291,7 +156,6 @@ pub async fn fetch_node_metrics(pool: &ClusterPool, context: &str) -> HashMap<St
                 map.insert(
                     name.to_string(),
                     NodeMetric {
-                        name: name.to_string(),
                         cpu_m,
                         mem_bytes,
                     },
@@ -349,12 +213,50 @@ pub async fn fetch_pod_metrics(
                 map.insert(
                     key,
                     PodMetric {
-                        namespace: ns,
-                        name: name.to_string(),
                         cpu_m,
                         mem_bytes,
                     },
                 );
+            }
+        }
+    }
+    map
+}
+
+/// Fetch live per-container CPU (millicores) & Memory (bytes) metrics for a single Pod.
+pub async fn fetch_pod_container_metrics(
+    pool: &ClusterPool,
+    context: &str,
+    namespace: &str,
+    pod_name: &str,
+) -> HashMap<String, (f64, u64)> {
+    let mut map = HashMap::new();
+    let Ok(client) = pool.client_for(context).await else {
+        return map;
+    };
+    let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
+    let mut ar = kube::api::ApiResource::from_gvk(&gvk);
+    ar.plural = "pods".to_string();
+    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &ar);
+    if let Ok(obj) = api.get(pod_name).await {
+        if let Ok(val) = serde_json::to_value(&obj) {
+            if let Some(cs) = val.get("containers").and_then(|v| v.as_array()) {
+                for c in cs {
+                    let Some(cname) = c.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let cpu_m = c
+                        .pointer("/usage/cpu")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_cpu_millicores)
+                        .unwrap_or(0.0);
+                    let mem_b = c
+                        .pointer("/usage/memory")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_memory_bytes)
+                        .unwrap_or(0);
+                    map.insert(cname.to_string(), (cpu_m, mem_b));
+                }
             }
         }
     }

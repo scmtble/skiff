@@ -104,17 +104,12 @@ impl TextInput {
             multiline: false,
             mono: false,
             theme,
-            text_size_px: 12.5,
+            text_size_px: 13.5,
         }
     }
 
-    pub fn multiline(mut self, enabled: bool) -> Self {
-        self.multiline = enabled;
-        self
-    }
-
-    pub fn mono(mut self, enabled: bool) -> Self {
-        self.mono = enabled;
+    pub fn with_text_size(mut self, px: f32) -> Self {
+        self.text_size_px = px;
         self
     }
 

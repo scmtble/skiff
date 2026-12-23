@@ -1,12 +1,14 @@
 use crate::k8s::contexts::KubeContextInfo;
 use crate::preferences::{Preferences, ViewMode, Workspace};
-use crate::theme::{ThemePalette, hash_context_index};
+use crate::theme::ThemePalette;
 use crate::ui::components::{
     btn_ghost, btn_outline, btn_primary, context_pill, empty_state, icon_svg, key_hint,
+    window_header_bar,
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
-use gpui::{Context, Entity, MouseButton, Subscription, deferred, div, prelude::*, px};
+use gpui::{Context, Entity, Focusable, MouseButton, Subscription, deferred, div, prelude::*, px};
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 pub enum HomeAction {
     OpenContexts(Vec<String>),
@@ -19,13 +21,16 @@ pub enum HomeAction {
     SetGridColumns(usize),
     NewWorkspace(Vec<String>),
     EditWorkspace(Workspace),
+    DuplicateWorkspace(Workspace),
     DeleteWorkspace(String),
+    EditContext(String),
     ToggleLock(String),
+    RevealKubeconfig(PathBuf),
 }
 
 #[derive(Debug, Clone)]
 enum HomeContextMenu {
-    Context { name: String, x: f32, y: f32 },
+    Context { name: String, source_file: PathBuf, x: f32, y: f32 },
     Workspace { ws: Workspace, x: f32, y: f32 },
 }
 
@@ -43,7 +48,7 @@ pub struct HomeView {
 
 impl HomeView {
     pub fn new(theme: ThemePalette, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| TextInput::new("Search by name, cluster or tag", theme, cx));
+        let search_input = cx.new(|cx| TextInput::new("Search by name, cluster or tag", theme, cx).with_text_size(14.0));
         let sub = cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| match event {
             TextInputEvent::Changed(val) => {
                 this.search_query = val.clone();
@@ -73,6 +78,37 @@ impl HomeView {
         self.search_input.update(cx, |i, cx| i.focus(window, cx));
     }
 
+    pub fn is_search_focused(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
+        self.search_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_contexts.is_empty() || self.view_menu_open || self.ctx_menu.is_some() {
+            self.selected_contexts.clear();
+            self.view_menu_open = false;
+            self.ctx_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub fn take_selected_contexts(&mut self, cx: &mut Context<Self>) -> Vec<String> {
+        let mut v: Vec<String> = self.selected_contexts.drain().collect();
+        v.sort();
+        if !v.is_empty() {
+            cx.notify();
+        }
+        v
+    }
+
+    pub fn toggle_select_all(&mut self, all_names: &[String], cx: &mut Context<Self>) {
+        if self.selected_contexts.len() == all_names.len() && !all_names.is_empty() {
+            self.selected_contexts.clear();
+        } else {
+            self.selected_contexts = all_names.iter().cloned().collect();
+        }
+        cx.notify();
+    }
+
     pub fn sync_theme(&mut self, theme: ThemePalette, cx: &mut Context<Self>) {
         self.search_input.update(cx, |input, cx| {
             input.theme = theme;
@@ -83,6 +119,7 @@ impl HomeView {
     pub fn render_home(
         &mut self,
         contexts: &[KubeContextInfo],
+        duplicate_contexts: &[String],
         prefs: &Preferences,
         theme: &ThemePalette,
         window: &gpui::Window,
@@ -110,6 +147,10 @@ impl HomeView {
                     || c.cluster.to_lowercase().contains(&query)
                     || c.server_host.to_lowercase().contains(&query)
                     || c_pref
+                        .and_then(|p| p.alias.as_deref())
+                        .map(|a| a.to_lowercase().contains(&query))
+                        .unwrap_or(false)
+                    || c_pref
                         .map(|p| p.tags.iter().any(|t| t.to_lowercase().contains(&query)))
                         .unwrap_or(false)
             })
@@ -136,35 +177,42 @@ impl HomeView {
         let oa_vm_list = on_action.clone();
         let oa_ref = on_action.clone();
 
-        // Fixed top-right utility controls (no full-width top bar)
+        // Fixed top-right utility controls (Aptakube: fixed top-6 right-6 flex items-center gap-2)
         let top_right = div()
             .absolute()
-            .top(px(14.0))
-            .right(px(20.0))
+            .top(px(20.0))
+            .right(px(24.0))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(
                 btn_ghost("home-theme-btn", theme)
+                    .h(px(32.0))
+                    .rounded(px(10.0))
                     .on_click(cx.listener(move |_, _, window, cx| {
                         on_theme(HomeAction::CycleTheme, window, cx);
                     }))
-                    .child(icon_svg(theme_icon, 14.0, theme.icon_default))
+                    .child(icon_svg(theme_icon, 15.0, theme.icon_default))
                     .child(prefs.theme.label()),
             )
             .child(
                 btn_ghost("home-shortcuts-btn", theme)
+                    .size(px(32.0))
+                    .p_0()
+                    .rounded(px(10.0))
                     .on_click(cx.listener(move |_, _, window, cx| {
                         on_shortcuts(HomeAction::OpenShortcuts, window, cx);
                     }))
-                    .child(icon_svg("icons/keyboard.svg", 14.0, theme.icon_default)),
+                    .child(icon_svg("icons/keyboard.svg", 16.0, theme.icon_default)),
             )
             .child(
                 btn_ghost("home-settings-btn", theme)
+                    .h(px(32.0))
+                    .rounded(px(10.0))
                     .on_click(cx.listener(move |_, _, window, cx| {
                         on_settings(HomeAction::OpenSettings, window, cx);
                     }))
-                    .child(icon_svg("icons/settings.svg", 14.0, theme.icon_default))
+                    .child(icon_svg("icons/settings.svg", 15.0, theme.icon_default))
                     .child("Settings"),
             );
 
@@ -195,8 +243,8 @@ impl HomeView {
             .child(
                 div()
                     .id("home-view-settings-btn")
-                    .size(px(34.0))
-                    .rounded(px(8.0))
+                    .size(px(36.0))
+                    .rounded(px(12.0))
                     .bg(theme.bg_card)
                     .border_1()
                     .border_color(if self.view_menu_open {
@@ -215,7 +263,7 @@ impl HomeView {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(icon_svg("icons/sliders.svg", 14.0, theme.icon_default)),
+                    .child(icon_svg("icons/sliders.svg", 16.0, theme.icon_default)),
             )
             .when(self.view_menu_open, |el| {
                 el.child(
@@ -395,13 +443,13 @@ impl HomeView {
                             .items_center()
                             .gap(px(8.0))
                             .w(px(320.0))
-                            .h(px(34.0))
-                            .px(px(10.0))
-                            .rounded(px(8.0))
+                            .h(px(36.0))
+                            .px(px(12.0))
+                            .rounded(px(12.0))
                             .bg(theme.bg_card)
                             .border_1()
                             .border_color(theme.border_default)
-                            .child(icon_svg("icons/search.svg", 14.0, theme.icon_muted))
+                            .child(icon_svg("icons/search.svg", 15.0, theme.icon_muted))
                             .child(div().flex_1().min_w_0().child(self.search_input.clone()))
                             .when(!self.search_query.is_empty(), |el| {
                                 el.child(
@@ -578,7 +626,7 @@ impl HomeView {
                                     .flex_1()
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
+                                            .text_size(px(14.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text_default)
                                             .overflow_hidden()
@@ -587,7 +635,7 @@ impl HomeView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.0))
                                             .text_color(theme.text_subtle)
                                             .overflow_hidden()
                                             .text_ellipsis()
@@ -661,14 +709,21 @@ impl HomeView {
                     let name = ctx_info.name.clone();
                     let name_click = name.clone();
                     let name_rclick = name.clone();
+                    let source_file_rclick = ctx_info.source_file.clone();
                     let is_selected = self.selected_contexts.contains(&name);
-                    let is_locked = prefs.is_context_locked(&name);
-                    let color_idx = prefs
-                        .contexts
-                        .get(&name)
-                        .and_then(|p| p.color)
-                        .unwrap_or_else(|| hash_context_index(&name));
-                    let (c_bg, c_border, c_text) = theme.cluster_color(color_idx);
+                    let c_pref = prefs.contexts.get(&name);
+                    let is_locked = c_pref.map(|p| p.locked).unwrap_or(false);
+                    let alias = c_pref.and_then(|p| p.alias.as_deref());
+                    let display_title = ctx_info.display_title(alias);
+                    let display_subtitle = ctx_info.display_subtitle(alias);
+                    let tags: Vec<String> = c_pref.map(|p| p.tags.clone()).unwrap_or_default();
+                    let custom_color = c_pref.and_then(|p| p.color);
+                    let (icon_bg, icon_border, icon_fg) = if let Some(ci) = custom_color {
+                        theme.cluster_color(ci)
+                    } else {
+                        let p_col = theme.provider_color(ctx_info.provider);
+                        (theme.bg_muted, theme.border_subtle, p_col)
+                    };
                     let oa_open = on_action.clone();
 
                     grid = grid.child(
@@ -730,6 +785,7 @@ impl HomeView {
                             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                 this.ctx_menu = Some(HomeContextMenu::Context {
                                     name: name_rclick.clone(),
+                                    source_file: source_file_rclick.clone(),
                                     x: f32::from(ev.position.x),
                                     y: f32::from(ev.position.y),
                                 });
@@ -737,19 +793,16 @@ impl HomeView {
                             }))
                             .child(
                                 div()
-                                    .size(px(38.0))
-                                    .rounded(px(12.0))
-                                    .bg(c_bg)
+                                    .size(px(44.0))
+                                    .rounded_full()
+                                    .bg(icon_bg)
                                     .border_1()
-                                    .border_color(c_border)
+                                    .border_color(icon_border)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .text_color(c_text)
-                                    .text_size(px(10.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(ctx_info.provider.short_badge()),
+                                    .child(icon_svg(ctx_info.provider.icon_path(), 22.0, icon_fg)),
                             )
                             .child(
                                 div()
@@ -765,25 +818,46 @@ impl HomeView {
                                             .gap(px(5.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(14.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme.text_strong)
+                                                    .text_color(theme.text_default)
                                                     .overflow_hidden()
                                                     .text_ellipsis()
-                                                    .child(name.clone()),
+                                                    .whitespace_nowrap()
+                                                    .child(display_title),
                                             )
                                             .when(is_locked, |el| {
-                                                el.child(icon_svg("icons/lock.svg", 11.5, theme.warning_icon))
+                                                el.child(icon_svg("icons/lock.svg", 12.0, theme.warning_icon))
                                             }),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.0))
                                             .text_color(theme.text_subtle)
                                             .overflow_hidden()
                                             .text_ellipsis()
-                                            .child(ctx_info.server_host.clone()),
-                                    ),
+                                            .whitespace_nowrap()
+                                            .child(display_subtitle),
+                                    )
+                                    .when(!tags.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .mt(px(2.0))
+                                                .children(tags.into_iter().take(4).map(|t| {
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.bg_muted)
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_subtle)
+                                                        .child(format!("#{t}"))
+                                                })),
+                                        )
+                                    }),
                             )
                             .when(is_selected, |el| {
                                 el.child(
@@ -830,10 +904,18 @@ impl HomeView {
                 .on_click(|_, _, cx| cx.stop_propagation());
 
             match menu {
-                HomeContextMenu::Context { name, .. } => {
+                HomeContextMenu::Context { name, source_file, .. } => {
                     let is_locked = prefs.is_context_locked(&name);
-                    let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name);
-                    let (oa1, oa2, oa3, oa4) = (on_action.clone(), on_action.clone(), on_action.clone(), on_action.clone());
+                    let (n1, n2, n3, n4, n5) = (name.clone(), name.clone(), name.clone(), name.clone(), name);
+                    let (oa1, oa2, oa3, oa4, oa5, oa6) = (
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                    );
+                    let reveal_label = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Folder" };
                     pop = pop
                         .child(menu_row("hm-open", "icons/external-link.svg", "Open", false, theme, cx.listener(move |this, _, w, cx| {
                             this.ctx_menu = None;
@@ -842,6 +924,11 @@ impl HomeView {
                         .child(menu_row("hm-term", "icons/terminal.svg", "Open in Terminal", false, theme, cx.listener(move |this, _, w, cx| {
                             this.ctx_menu = None;
                             oa2(HomeAction::OpenTerminal(vec![n2.clone()]), w, cx);
+                        })))
+                        .child(div().h(px(1.0)).my(px(3.0)).bg(theme.border_subtle))
+                        .child(menu_row("hm-edit", "icons/edit.svg", "Edit Context…", false, theme, cx.listener(move |this, _, w, cx| {
+                            this.ctx_menu = None;
+                            oa5(HomeAction::EditContext(n5.clone()), w, cx);
                         })))
                         .child(menu_row(
                             "hm-lock",
@@ -857,14 +944,26 @@ impl HomeView {
                         .child(menu_row("hm-ws", "icons/layers.svg", "Save as Workspace", false, theme, cx.listener(move |this, _, w, cx| {
                             this.ctx_menu = None;
                             oa4(HomeAction::NewWorkspace(vec![n4.clone()]), w, cx);
+                        })))
+                        .child(div().h(px(1.0)).my(px(3.0)).bg(theme.border_subtle))
+                        .child(menu_row("hm-reveal", "icons/folder.svg", reveal_label, false, theme, cx.listener(move |this, _, w, cx| {
+                            this.ctx_menu = None;
+                            oa6(HomeAction::RevealKubeconfig(source_file.clone()), w, cx);
                         })));
                 }
                 HomeContextMenu::Workspace { ws, .. } => {
                     let ws_open = ws.contexts.clone();
                     let ws_term = ws.contexts.clone();
                     let ws_edit = ws.clone();
+                    let ws_dup = ws.clone();
                     let ws_del = ws.id.clone();
-                    let (oa1, oa2, oa3, oa4) = (on_action.clone(), on_action.clone(), on_action.clone(), on_action.clone());
+                    let (oa1, oa2, oa3, oa4, oa5) = (
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                        on_action.clone(),
+                    );
                     pop = pop
                         .child(menu_row("hw-open", "icons/external-link.svg", "Open", false, theme, cx.listener(move |this, _, w, cx| {
                             this.ctx_menu = None;
@@ -874,10 +973,16 @@ impl HomeView {
                             this.ctx_menu = None;
                             oa2(HomeAction::OpenTerminal(ws_term.clone()), w, cx);
                         })))
-                        .child(menu_row("hw-edit", "icons/settings.svg", "Edit Workspace", false, theme, cx.listener(move |this, _, w, cx| {
+                        .child(div().h(px(1.0)).my(px(3.0)).bg(theme.border_subtle))
+                        .child(menu_row("hw-edit", "icons/edit.svg", "Edit Workspace", false, theme, cx.listener(move |this, _, w, cx| {
                             this.ctx_menu = None;
                             oa3(HomeAction::EditWorkspace(ws_edit.clone()), w, cx);
                         })))
+                        .child(menu_row("hw-dup", "icons/copy.svg", "Duplicate", false, theme, cx.listener(move |this, _, w, cx| {
+                            this.ctx_menu = None;
+                            oa5(HomeAction::DuplicateWorkspace(ws_dup.clone()), w, cx);
+                        })))
+                        .child(div().h(px(1.0)).my(px(3.0)).bg(theme.border_subtle))
                         .child(menu_row("hw-del", "icons/trash.svg", "Delete Workspace", true, theme, cx.listener(move |this, _, w, cx| {
                             this.ctx_menu = None;
                             oa4(HomeAction::DeleteWorkspace(ws_del.clone()), w, cx);
@@ -915,16 +1020,53 @@ impl HomeView {
                 div()
                     .id("home-scroll")
                     .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
-                    .px(px(28.0))
-                    .pb(px(120.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(header)
-                    .child(ws_section)
-                    .child(ctx_section),
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(28.0))
+                            .pb(px(120.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .child(header)
+                            .when(!duplicate_contexts.is_empty(), |el| {
+                                let noun = if duplicate_contexts.len() == 1 { "context" } else { "contexts" };
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(container_max_w))
+                                        .mb(px(16.0))
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .bg(theme.warning_bg_subtle)
+                                        .border_1()
+                                        .border_color(theme.warning_border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(icon_svg("icons/alert-triangle.svg", 14.0, theme.warning_icon))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.warning_text)
+                                                .child(format!(
+                                                    "Duplicate {noun} found ({}). Only the first one is listed.",
+                                                    duplicate_contexts.join(", ")
+                                                )),
+                                        ),
+                                )
+                            })
+                            .child(ws_section)
+                            .child(ctx_section),
+                    ),
             )
+            .child(window_header_bar(
+                div().absolute().top_0().left_0().right_0().h(px(44.0)),
+            ))
             .child(top_right)
             .when(sel_count > 0, |el| {
                 let open_label = format!(

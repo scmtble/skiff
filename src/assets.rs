@@ -65,7 +65,30 @@ embedded_icons!(
     "arrow-right",
     "keyboard",
     "plug",
+    "provider-aws",
+    "provider-azure",
+    "provider-gcp",
+    "provider-do",
+    "provider-oracle",
+    "provider-docker",
+    "provider-minikube",
+    "provider-orbstack",
+    "git-compare",
+    "alert-triangle",
+    "globe",
+    "edit",
+    "eye",
+    "eye-off",
+    "square",
 );
+
+pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {
+    vec![
+        Cow::Borrowed(include_bytes!("../assets/fonts/Inter.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf")),
+    ]
+}
 
 pub struct Assets;
 

@@ -1,6 +1,66 @@
 use crate::k8s::resources::StatusSeverity;
 use crate::theme::{ThemePalette, hash_context_index};
-use gpui::{AnyElement, Div, Hsla, SharedString, Stateful, Svg, div, prelude::*, px, svg};
+use gpui::{AnyElement, Div, Hsla, MouseButton, SharedString, Stateful, Svg, div, prelude::*, px, svg};
+use std::cell::Cell;
+
+thread_local! {
+    static WINDOW_DRAG_ORIGIN: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+}
+
+/// Prevents an interactive child inside a window header bar from triggering
+/// header drag-to-move or double-click-to-maximize.
+pub fn no_window_drag<E: InteractiveElement>(el: E) -> E {
+    el.on_mouse_down(MouseButton::Left, |_, window, _| {
+        window.prevent_default();
+    })
+}
+
+/// Turns a top header / titlebar container into a window drag + double-click-to-maximize bar:
+/// - Double-clicking empty space maximizes/restores the window (`window.zoom_window()`, NOT fullscreen).
+/// - Dragging empty space (> 4px) moves the window (`window.start_window_move()`).
+/// - Interactive children that call `window.prevent_default()` (`btn_*`, focusable inputs,
+///   and elements wrapped with `no_window_drag`) remain unaffected.
+pub fn window_header_bar<E: InteractiveElement>(el: E) -> E {
+    el.on_mouse_down(MouseButton::Left, |ev, window, _| {
+        if window.default_prevented() {
+            WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+            return;
+        }
+        if ev.click_count == 2 {
+            WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+            window.zoom_window();
+        } else if ev.click_count == 1 {
+            WINDOW_DRAG_ORIGIN.with(|o| o.set(Some((f32::from(ev.position.x), f32::from(ev.position.y)))));
+        } else {
+            WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+        }
+    })
+    .on_mouse_move(|ev, window, cx| {
+        let Some((ox, oy)) = WINDOW_DRAG_ORIGIN.with(|o| o.get()) else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+            return;
+        }
+        let dx = f32::from(ev.position.x) - ox;
+        let dy = f32::from(ev.position.y) - oy;
+        if dx.hypot(dy) > 4.0 {
+            WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+            cx.stop_active_drag(window);
+            window.start_window_move();
+        }
+    })
+    .on_mouse_up(MouseButton::Left, |_, _, _| {
+        WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+    })
+    .on_mouse_up_out(MouseButton::Left, |_, _, _| {
+        WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+    })
+    .on_mouse_down_out(|_, _, _| {
+        WINDOW_DRAG_ORIGIN.with(|o| o.set(None));
+    })
+}
 
 pub fn icon_svg(path: impl Into<SharedString>, size_px: f32, color: Hsla) -> Svg {
     svg()
@@ -25,17 +85,17 @@ pub fn status_badge(label: impl Into<SharedString>, severity: StatusSeverity, th
         .flex()
         .items_center()
         .gap(px(5.0))
-        .px(px(7.0))
-        .py(px(1.5))
-        .rounded_full()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(8.0))
         .bg(bg)
         .border_1()
         .border_color(border)
         .text_color(text)
-        .text_size(px(11.0))
+        .text_size(px(12.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .child(div().size(px(5.5)).rounded_full().bg(dot).flex_shrink_0())
+        .child(div().size(px(6.0)).rounded_full().bg(dot).flex_shrink_0())
         .child(label.into())
 }
 
@@ -46,14 +106,14 @@ pub fn context_pill(name: &str, custom_color: Option<usize>, theme: &ThemePalett
         .flex()
         .items_center()
         .gap(px(4.0))
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
+        .px(px(7.0))
+        .py(px(1.5))
+        .rounded(px(6.0))
         .bg(bg)
         .border_1()
         .border_color(border)
         .text_color(text)
-        .text_size(px(11.0))
+        .text_size(px(12.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .whitespace_nowrap()
         .overflow_hidden()
@@ -66,14 +126,14 @@ pub fn key_hint(keys: &[&str], theme: &ThemePalette) -> Div {
     for k in keys {
         row = row.child(
             div()
-                .px(px(4.0))
-                .py(px(0.5))
-                .rounded(px(3.0))
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
                 .bg(theme.bg_muted)
                 .border_1()
                 .border_color(theme.border_default)
                 .text_color(theme.text_subtle)
-                .text_size(px(10.0))
+                .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .child(k.to_string()),
         );
@@ -82,84 +142,96 @@ pub fn key_hint(keys: &[&str], theme: &ThemePalette) -> Div {
 }
 
 pub fn btn_primary(id: impl Into<SharedString>, label: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(theme.brand_600)
-        .hover(|s| s.bg(theme.brand_700))
-        .active(|s| s.bg(theme.brand_800))
-        .text_color(theme.text_on_color)
-        .text_size(px(12.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .child(label.into())
+    no_window_drag(
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(14.0))
+            .rounded(px(6.0))
+            .bg(theme.brand_600)
+            .hover(|s| s.bg(theme.brand_700))
+            .active(|s| s.bg(theme.brand_800))
+            .border_1()
+            .border_color(theme.brand_600)
+            .text_color(theme.text_on_color)
+            .text_size(px(13.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .child(label.into()),
+    )
 }
 
 pub fn btn_outline(id: impl Into<SharedString>, label: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(theme.bg_card)
-        .hover(|s| s.bg(theme.bg_muted))
-        .border_1()
-        .border_color(theme.border_default)
-        .text_color(theme.text_default)
-        .text_size(px(12.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .child(label.into())
+    no_window_drag(
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(12.0))
+            .rounded(px(6.0))
+            .bg(theme.bg_card)
+            .hover(|s| s.bg(theme.bg_muted))
+            .border_1()
+            .border_color(theme.border_default)
+            .text_color(theme.text_default)
+            .text_size(px(13.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .child(label.into()),
+    )
 }
 
 pub fn btn_danger(id: impl Into<SharedString>, label: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(theme.danger_bg)
-        .hover(|s| s.bg(theme.danger_bg_hover))
-        .text_color(theme.text_on_color)
-        .text_size(px(12.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .cursor_pointer()
-        .whitespace_nowrap()
-        .child(label.into())
+    no_window_drag(
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .h(px(32.0))
+            .px(px(14.0))
+            .rounded(px(6.0))
+            .bg(theme.danger_bg)
+            .hover(|s| s.bg(theme.danger_bg_hover))
+            .border_1()
+            .border_color(theme.danger_bg)
+            .text_color(theme.text_on_color)
+            .text_size(px(13.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .child(label.into()),
+    )
 }
 
 pub fn btn_ghost(id: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .px(px(7.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(theme.bg_hover))
-        .active(|s| s.bg(theme.bg_pressed))
-        .text_color(theme.text_muted)
-        .text_size(px(12.0))
-        .cursor_pointer()
-        .whitespace_nowrap()
+    no_window_drag(
+        div()
+            .id(id.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_default))
+            .active(|s| s.bg(theme.bg_pressed))
+            .text_color(theme.text_muted)
+            .text_size(px(13.0))
+            .cursor_pointer()
+            .whitespace_nowrap(),
+    )
 }
 
 pub fn card_container(theme: &ThemePalette) -> Div {
@@ -227,14 +299,14 @@ pub fn chip(label: impl Into<SharedString>, theme: &ThemePalette) -> AnyElement 
     div()
         .flex()
         .items_center()
-        .px(px(6.0))
+        .px(px(7.0))
         .py(px(2.0))
-        .rounded(px(4.0))
+        .rounded(px(6.0))
         .bg(theme.bg_muted)
         .border_1()
         .border_color(theme.border_default)
         .text_color(theme.text_muted)
-        .text_size(px(11.0))
+        .text_size(px(12.0))
         .child(label.into())
         .into_any_element()
 }

@@ -1,5 +1,5 @@
 use crate::theme::ThemePalette;
-use crate::ui::components::icon_svg;
+use crate::ui::components::{icon_svg, no_window_drag};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use gpui::{Context, Entity, Focusable, MouseButton, Subscription, deferred, div, prelude::*, px};
 
@@ -91,10 +91,6 @@ impl NamespacePicker {
         }
     }
 
-    pub fn selected(&self) -> &[String] {
-        &self.selected
-    }
-
     pub fn is_input_focused(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
         self.open && self.search_input.read(cx).focus_handle(cx).is_focused(window)
     }
@@ -157,9 +153,7 @@ impl Render for NamespacePicker {
 
         let matching_for_all = sorted.clone();
 
-        div()
-            .relative()
-            .flex_shrink_0()
+        no_window_drag(div().relative().flex_shrink_0())
             .child(
                 div()
                     .id("ns-picker-btn")
@@ -167,12 +161,12 @@ impl Render for NamespacePicker {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .min_w(px(148.0))
-                    .max_w(px(210.0))
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(if has_filter { theme.brand_subtle } else { theme.bg_card })
+                    .min_w(px(164.0))
+                    .max_w(px(220.0))
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(if has_filter { theme.brand_subtle } else { theme.bg_default })
                     .border_1()
                     .border_color(if self.open {
                         theme.border_focus
@@ -193,7 +187,7 @@ impl Render for NamespacePicker {
                     }))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(14.0))
                             .font_weight(if has_filter {
                                 gpui::FontWeight::MEDIUM
                             } else {
@@ -202,20 +196,18 @@ impl Render for NamespacePicker {
                             .text_color(if has_filter {
                                 theme.brand_400
                             } else {
-                                theme.text_default
+                                theme.text_subtle
                             })
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .child(label),
                     )
-                    .child(icon_svg("icons/chevron-down.svg", 12.0, theme.icon_muted)),
+                    .child(icon_svg("icons/chevron-down.svg", 13.0, theme.icon_muted)),
             )
             .when(self.open, |el| {
                 let mut list = div()
-                    .id("ns-picker-list")
-                    .max_h(px(260.0))
-                    .overflow_y_scroll()
+                    .w_full()
                     .flex()
                     .flex_col();
 
@@ -357,7 +349,13 @@ impl Render for NamespacePicker {
                                     .child(icon_svg("icons/search.svg", 12.0, theme.icon_muted))
                                     .child(div().flex_1().min_w_0().child(self.search_input.clone())),
                             )
-                            .child(list),
+                            .child(
+                                div()
+                                    .id("ns-picker-list")
+                                    .max_h(px(260.0))
+                                    .overflow_y_scroll()
+                                    .child(list),
+                            ),
                     )
                     .with_priority(1),
                 )

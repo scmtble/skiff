@@ -7,7 +7,7 @@ use gpui::{
 
 #[derive(Debug, Clone)]
 pub enum CodeEditorEvent {
-    Changed(String),
+    Changed,
 }
 
 pub struct CodeEditor {
@@ -49,7 +49,7 @@ impl CodeEditor {
     }
 
     fn emit_change(&mut self, cx: &mut Context<Self>) {
-        cx.emit(CodeEditorEvent::Changed(self.value()));
+        cx.emit(CodeEditorEvent::Changed);
         cx.notify();
     }
 

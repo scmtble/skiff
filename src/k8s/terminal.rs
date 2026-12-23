@@ -40,7 +40,6 @@ trait PtyController: Send {
 }
 
 pub struct TerminalSession {
-    pub id: String,
     pub title: String,
     pub target: TerminalTarget,
     parser: Arc<Mutex<vt100::Parser>>,
@@ -96,7 +95,6 @@ impl TerminalSession {
             })?;
 
         Ok(Self {
-            id: uuid::Uuid::new_v4().to_string(),
             title,
             target: target_saved,
             parser,

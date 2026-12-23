@@ -13,13 +13,9 @@ pub struct PortForwardEntry {
     pub id: String,
     pub context: String,
     pub namespace: String,
-    pub kind: String,
     pub name: String,
-    pub pod_name: String,
     pub local_port: u16,
     pub target_port: u16,
-    pub status: String,
-    pub error: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -91,13 +87,9 @@ impl PortForwardManager {
             id: id.clone(),
             context: context.clone(),
             namespace: namespace.clone(),
-            kind: kind.clone(),
             name: name.clone(),
-            pod_name: pod_name.clone(),
             local_port: actual_local,
             target_port,
-            status: "Active".to_string(),
-            error: None,
         };
 
         let pods_api: Api<Pod> = Api::namespaced(client, &namespace);
