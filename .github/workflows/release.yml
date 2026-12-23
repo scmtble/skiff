@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.0). Must match Cargo.toml version.'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
 
@@ -30,27 +30,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Validate tag & Cargo.toml version
+      - name: Validate release tag
         id: meta
         shell: python3 {0}
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          import datetime, os, sys, tomllib
+          import datetime, os, re, sys
 
           tag = (os.environ.get("INPUT_TAG") or os.environ["REF_NAME"]).strip()
           if not tag.startswith("v"):
               sys.exit(f"Tag must start with 'v', got: {tag}")
           version = tag[1:]
-
-          with open("Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["package"]["version"]
-          if cargo_ver != version:
-              sys.exit(
-                  f"Version mismatch: tag is {tag} ({version}) but Cargo.toml has {cargo_ver}. "
-                  "Bump Cargo.toml before tagging to prevent updater version mismatch."
-              )
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
+              sys.exit(f"Tag version must be valid SemVer (e.g. v0.2.0), got: {tag}")
 
           pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -113,6 +107,8 @@ jobs:
           echo "CARGO_TARGET_DIR=$HOME/.cache/skiff-cargo-target/release" >> "$GITHUB_ENV"
 
       - name: Build release binary
+        env:
+          SKIFF_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package macOS Skiff.app (.tar.gz)
@@ -193,11 +189,16 @@ jobs:
           pub_date = os.environ["PUB_DATE"]
 
           # Build concise release notes from commits since previous tag
+          tag_exists = subprocess.run(
+              ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+              capture_output=True
+          ).returncode == 0
+          target_ref = tag if tag_exists else "HEAD"
           prev_tag = subprocess.run(
-              ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+              ["git", "describe", "--tags", "--abbrev=0", f"{target_ref}^" if tag_exists else target_ref],
               capture_output=True, text=True
           )
-          log_range = f"{prev_tag.stdout.strip()}..{tag}" if prev_tag.returncode == 0 else tag
+          log_range = f"{prev_tag.stdout.strip()}..{target_ref}" if prev_tag.returncode == 0 else target_ref
           commits = subprocess.run(
               ["git", "log", log_range, "--no-merges", "--pretty=format:- %s (%h)"],
               capture_output=True, text=True
