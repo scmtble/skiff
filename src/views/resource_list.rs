@@ -1157,7 +1157,7 @@ impl ResourceListView {
             )
             .into_any_element()
         } else {
-            uniform_list(
+            let mut ulist = uniform_list(
                 "resource-list-uniform",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
@@ -1555,8 +1555,9 @@ impl ResourceListView {
             )
             .flex_1()
             .min_h_0()
-            .track_scroll(&self.scroll_handle)
-            .into_any_element()
+            .track_scroll(&self.scroll_handle);
+            ulist.style().restrict_scroll_to_axis = Some(true);
+            ulist.into_any_element()
         };
 
         // Right-click row context menu

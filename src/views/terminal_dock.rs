@@ -5,9 +5,9 @@ use crate::ui::ansi::vt100_color_to_hsla;
 use crate::ui::components::{btn_ghost, icon_svg};
 use async_channel::Receiver;
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
+    AnimationExt, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, canvas, div, font, prelude::*, px,
+    SharedString, SpringAnimation, SpringConfig, SpringPlayback, canvas, div, font, prelude::*, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -581,7 +581,7 @@ impl Render for TerminalDock {
             .flex()
             .flex_col()
             .w_full()
-            .h(px(total_h))
+            .overflow_hidden()
             .flex_shrink_0()
             .bg(theme.bg_card)
             .border_t_1()
@@ -839,32 +839,14 @@ impl Render for TerminalDock {
                 let term_font_sz = self.font_size;
                 let term_row_h = self.row_height_px();
 
-                let mut screen_el = div()
-                    .id("terminal-screen")
+                let mut rows_col = div()
                     .relative()
+                    .w_full()
+                    .min_h_full()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .bg(theme.terminal_bg)
                     .px(px(TERM_PAD_X_PX))
                     .py(px(TERM_PAD_Y_PX))
-                    .font_family(term_font_fam)
-                    .text_size(px(term_font_sz))
-                    .line_height(px(term_row_h))
-                    .cursor(CursorStyle::IBeam)
-                    .track_focus(&self.focus_handle)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_screen_mouse_down))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_screen_right_down))
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        this.handle_window_selection_move(ev.position, cx);
-                    }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.end_selection(cx);
-                    }))
-                    .on_key_down(cx.listener(Self::on_key_down))
                     .child(bounds_tracker);
 
                 for (r_idx, row) in snap.lines.iter().enumerate() {
@@ -933,8 +915,31 @@ impl Render for TerminalDock {
                             row_div = row_div.child(span.child(trimmed));
                         }
                     }
-                    screen_el = screen_el.child(row_div);
+                    rows_col = rows_col.child(row_div);
                 }
+
+                let screen_el = div()
+                    .id("terminal-screen")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .bg(theme.terminal_bg)
+                    .font_family(term_font_fam)
+                    .text_size(px(term_font_sz))
+                    .line_height(px(term_row_h))
+                    .cursor(CursorStyle::IBeam)
+                    .track_focus(&self.focus_handle)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_screen_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_screen_right_down))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.handle_window_selection_move(ev.position, cx);
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.end_selection(cx);
+                    }))
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .child(rows_col);
 
                 root = root.child(screen_el);
             } else if let Some(ref err) = self.last_error {
@@ -965,6 +970,15 @@ impl Render for TerminalDock {
             }
         }
 
-        root
+        let spring = SpringAnimation::new(SpringConfig::new(320.0, 32.0, 1.0))
+            .to(px(total_h))
+            .with_epsilon(0.5)
+            .playback(if self.dragging_resize {
+                SpringPlayback::Completed
+            } else {
+                SpringPlayback::Running
+            });
+
+        root.with_spring("terminal-dock-height", spring, |el, h| el.h(h))
     }
 }

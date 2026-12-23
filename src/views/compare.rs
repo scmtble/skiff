@@ -402,14 +402,52 @@ impl CompareView {
                         DiffKind::Changed => (t.danger_bg_subtle, t.success_bg_subtle, t.danger_text, t.success_text),
                         DiffKind::Separator(_) => unreachable!(),
                     };
+                    let line_num_col: gpui::Hsla = if t.is_dark {
+                        gpui::rgb(0x858585).into()
+                    } else {
+                        t.text_placeholder
+                    };
+                    let l_cell = if row.kind == DiffKind::Equal {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(crate::ui::yaml_highlight::highlight_yaml_line(&row.left_text, &t))
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(l_fg)
+                            .child(row.left_text.clone())
+                    };
+                    let r_cell = if row.kind == DiffKind::Equal {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(crate::ui::yaml_highlight::highlight_yaml_line(&row.right_text, &t))
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_color(r_fg)
+                            .child(row.right_text.clone())
+                    };
                     out.push(
                         div()
-                            .h(px(20.0))
+                            .h(px(21.0))
                             .w_full()
                             .flex()
                             .items_center()
+                            .bg(t.bg_card)
                             .font_family(crate::theme::MONO_FONT)
-                            .text_size(px(12.0))
+                            .text_size(px(14.0))
                             .child(
                                 div()
                                     .flex_1()
@@ -422,23 +460,15 @@ impl CompareView {
                                     .border_color(t.border_subtle)
                                     .child(
                                         div()
-                                            .w(px(42.0))
-                                            .pr(px(8.0))
+                                            .w(px(48.0))
+                                            .pr(px(10.0))
                                             .text_right()
-                                            .text_size(px(10.5))
-                                            .text_color(t.text_placeholder)
+                                            .text_size(px(12.5))
+                                            .text_color(line_num_col)
                                             .flex_shrink_0()
                                             .child(row.left_no.map(|n| n.to_string()).unwrap_or_default()),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_color(l_fg)
-                                            .child(row.left_text.clone()),
-                                    ),
+                                    .child(l_cell),
                             )
                             .child(
                                 div()
@@ -450,23 +480,15 @@ impl CompareView {
                                     .bg(r_bg)
                                     .child(
                                         div()
-                                            .w(px(42.0))
-                                            .pr(px(8.0))
+                                            .w(px(48.0))
+                                            .pr(px(10.0))
                                             .text_right()
-                                            .text_size(px(10.5))
-                                            .text_color(t.text_placeholder)
+                                            .text_size(px(12.5))
+                                            .text_color(line_num_col)
                                             .flex_shrink_0()
                                             .child(row.right_no.map(|n| n.to_string()).unwrap_or_default()),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_color(r_fg)
-                                            .child(row.right_text.clone()),
-                                    ),
+                                    .child(r_cell),
                             ),
                     );
                 }
@@ -474,6 +496,7 @@ impl CompareView {
             })
             .flex_1()
             .min_h_0()
+            .bg(theme.bg_card)
             .track_scroll(&self.scroll)
             .into_any_element()
         };

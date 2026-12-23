@@ -29,6 +29,7 @@ pub enum LogEvent {
 pub struct PodFileEntry {
     pub name: String,
     pub is_dir: bool,
+    pub perms: String,
     pub size: String,
     pub modified: String,
 }
@@ -206,6 +207,120 @@ pub async fn trigger_cronjob(
     let job_api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &job_ar);
     job_api.create(&PostParams::default(), &job_obj).await?;
     Ok(job_name)
+}
+
+pub async fn set_cronjob_suspend(
+    pool: &ClusterPool,
+    context: &str,
+    namespace: &str,
+    name: &str,
+    suspend: bool,
+) -> Result<()> {
+    let client = pool.client_for(context).await?;
+    let cj_gvk = kube::core::GroupVersionKind::gvk("batch", "v1", "CronJob");
+    let mut cj_ar = kube::api::ApiResource::from_gvk(&cj_gvk);
+    cj_ar.plural = "cronjobs".to_string();
+    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &cj_ar);
+    let patch = json!({ "spec": { "suspend": suspend } });
+    api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await?;
+    Ok(())
+}
+
+/// Cordons a Node and evicts/deletes non-DaemonSet, non-mirror pods scheduled on it (matching Aptakube's Drain).
+pub async fn drain_node(pool: &ClusterPool, context: &str, node_name: &str) -> Result<usize> {
+    set_node_unschedulable(pool, context, node_name, true).await?;
+    let client = pool.client_for(context).await?;
+    let pods_all: Api<Pod> = Api::all(client.clone());
+    let lp = kube::api::ListParams::default()
+        .fields(&format!("spec.nodeName={node_name}"));
+    let list = pods_all.list(&lp).await?;
+    let mut evicted = 0usize;
+    for p in list.items {
+        let Some(name) = p.metadata.name.as_deref() else {
+            continue;
+        };
+        let ns = p.metadata.namespace.as_deref().unwrap_or("default");
+        // Skip mirror pods
+        if p.metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"))
+        {
+            continue;
+        }
+        // Skip DaemonSet-owned pods
+        let is_ds = p
+            .metadata
+            .owner_references
+            .as_ref()
+            .is_some_and(|owners| owners.iter().any(|o| o.kind == "DaemonSet"));
+        if is_ds {
+            continue;
+        }
+        // Skip already completed pods
+        let phase = p
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .unwrap_or("");
+        if matches!(phase, "Succeeded" | "Failed") {
+            continue;
+        }
+        let ns_pods: Api<Pod> = Api::namespaced(client.clone(), ns);
+        if ns_pods.delete(name, &DeleteParams::default()).await.is_ok() {
+            evicted += 1;
+        }
+    }
+    Ok(evicted)
+}
+
+pub async fn helm_rollback(
+    context: &str,
+    namespace: &str,
+    release_name: &str,
+    revision: Option<u64>,
+) -> Result<String> {
+    let mut cmd = tokio::process::Command::new("helm");
+    cmd.arg("rollback").arg(release_name);
+    if let Some(rev) = revision {
+        cmd.arg(rev.to_string());
+    }
+    cmd.args(["-n", namespace, "--kube-context", context]);
+    let output = cmd
+        .output()
+        .await
+        .context("Failed to execute helm CLI (ensure `helm` is installed on PATH)")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("helm rollback failed: {}", err.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub async fn helm_uninstall(
+    context: &str,
+    namespace: &str,
+    release_name: &str,
+) -> Result<String> {
+    let mut cmd = tokio::process::Command::new("helm");
+    cmd.args([
+        "uninstall",
+        release_name,
+        "-n",
+        namespace,
+        "--kube-context",
+        context,
+    ]);
+    let output = cmd
+        .output()
+        .await
+        .context("Failed to execute helm CLI (ensure `helm` is installed on PATH)")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("helm uninstall failed: {}", err.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 pub async fn apply_yaml(pool: &ClusterPool, context: &str, yaml_text: &str) -> Result<Vec<String>> {
@@ -396,6 +511,7 @@ pub async fn list_pod_files(
         }
         entries.push(PodFileEntry {
             is_dir: perms.starts_with('d'),
+            perms,
             name,
             size,
             modified,
@@ -423,7 +539,86 @@ pub async fn read_pod_file(
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("Failed to read file: {err}"));
     }
+    // Detect binary payload (NUL byte in first 8KB) matching Aptakube's non-text check
+    let check_len = output.stdout.len().min(8192);
+    if output.stdout[..check_len].contains(&0) {
+        return Err(anyhow!("__BINARY_FILE__"));
+    }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+pub async fn download_pod_file(
+    context: &str,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    remote_path: &str,
+) -> Result<std::path::PathBuf> {
+    let file_name = std::path::Path::new(remote_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin");
+    let downloads_dir = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir);
+    let dest = downloads_dir.join(file_name);
+
+    let mut cmd = tokio::process::Command::new("kubectl");
+    cmd.args(["--context", context, "-n", namespace, "exec", pod_name]);
+    if let Some(c) = container {
+        cmd.args(["-c", c]);
+    }
+    cmd.args(["--", "cat", remote_path]);
+    let output = cmd.output().await.context("Failed to execute kubectl exec")?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("Download failed: {}", err.trim()));
+    }
+    tokio::fs::write(&dest, &output.stdout)
+        .await
+        .with_context(|| format!("Failed to write {}", dest.display()))?;
+    Ok(dest)
+}
+
+pub fn stream_pod_file_tail(
+    context: String,
+    namespace: String,
+    pod_name: String,
+    container: Option<String>,
+    remote_path: String,
+    tx: Sender<Result<String, String>>,
+) -> AbortHandle {
+    runtime::spawn(async move {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut cmd = tokio::process::Command::new("kubectl");
+        cmd.args(["--context", &context, "-n", &namespace, "exec", &pod_name]);
+        if let Some(ref c) = container {
+            cmd.args(["-c", c]);
+        }
+        cmd.args(["--", "tail", "-n", "200", "-f", &remote_path]);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(Err(format!("Failed to start tail: {e}"))).await;
+                return;
+            }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if tx.send(Ok(line)).await.is_err() {
+                break;
+            }
+        }
+        let _ = child.kill().await;
+    })
+    .abort_handle()
 }
 
 #[cfg(test)]

@@ -6,9 +6,10 @@ use crate::ui::components::{
     window_header_bar,
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
-use gpui::{Context, Entity, Focusable, MouseButton, Subscription, deferred, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Entity, Focusable, MouseButton, Subscription, deferred, div, ease_out_quint, prelude::*, px};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub enum HomeAction {
     OpenContexts(Vec<String>),
@@ -1087,9 +1088,9 @@ impl HomeView {
                                 .items_center()
                                 .gap(px(10.0))
                                 .px(px(14.0))
-                                .py(px(8.0))
-                                .rounded(px(14.0))
-                                .bg(theme.bg_card)
+                                .py(px(10.0))
+                                .rounded(px(24.0))
+                                .bg(theme.bg_muted)
                                 .border_1()
                                 .border_color(theme.border_strong)
                                 .shadow_lg()
@@ -1135,6 +1136,11 @@ impl HomeView {
                                             oa_sel_open(HomeAction::OpenContexts(ctxs), window, cx);
                                         }),
                                     ),
+                                )
+                                .with_animation(
+                                    "home-sel-bar-in",
+                                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                                    |d, t| d.opacity(t).mb(px((1.0 - t) * -8.0)),
                                 ),
                         ),
                 )

@@ -158,6 +158,27 @@ pub enum PendingConfirmAction {
         namespace: String,
         name: String,
     },
+    ToggleCronJobSuspend {
+        context: String,
+        namespace: String,
+        name: String,
+        suspend: bool,
+    },
+    DrainNode {
+        context: String,
+        name: String,
+    },
+    HelmRollback {
+        context: String,
+        namespace: String,
+        name: String,
+        revision: Option<u64>,
+    },
+    HelmUninstall {
+        context: String,
+        namespace: String,
+        name: String,
+    },
     Reconcile {
         context: String,
         namespace: Option<String>,

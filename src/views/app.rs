@@ -1,5 +1,5 @@
 use crate::assets::Assets;
-use crate::k8s::actions::{apply_yaml, delete_resource, restart_rollout, scale_resource, set_node_unschedulable, trigger_cronjob, trigger_reconcile};
+use crate::k8s::actions::{apply_yaml, delete_resource, drain_node, helm_rollback, helm_uninstall, restart_rollout, scale_resource, set_cronjob_suspend, set_node_unschedulable, trigger_cronjob, trigger_reconcile};
 use crate::k8s::contexts::{ClusterPool, KubeContextInfo, load_contexts_with_duplicates};
 use crate::k8s::portforward::PortForwardManager;
 use crate::k8s::resources::{CrdSpec, ResourceSpec, find_spec_by_path};
@@ -27,9 +27,9 @@ use crate::views::types::{
     Toast, ToastKind, YAML_TEMPLATES,
 };
 use gpui::{
-    App, Bounds, Context, Entity, Focusable, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point,
-    prelude::*, px, size,
+    Animation, AnimationExt, App, Bounds, Context, Entity, Focusable, KeyBinding, KeyDownEvent,
+    Menu, MenuItem, MouseButton, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, div, ease_out_quint, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use std::time::{Duration, Instant};
@@ -1457,6 +1457,75 @@ impl SkiffApp {
                         })
                         .detach();
                     }
+                    PendingConfirmAction::ToggleCronJobSuspend { context, namespace, name, suspend } => {
+                        let nm = name.clone();
+                        let (tx, rx) = async_channel::bounded(1);
+                        runtime::spawn(async move {
+                            let _ = tx.send(set_cronjob_suspend(&pool, &context, &namespace, &name, suspend).await).await;
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(res) = rx.recv().await {
+                                let _ = this.update(cx, |this, cx| match res {
+                                    Ok(_) => this.toast(
+                                        ToastKind::Success,
+                                        if suspend { format!("Suspended {nm}") } else { format!("Resumed {nm}") },
+                                        None,
+                                        cx,
+                                    ),
+                                    Err(e) => this.toast(ToastKind::Error, "CronJob update failed", Some(e.to_string()), cx),
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    PendingConfirmAction::DrainNode { context, name } => {
+                        let nm = name.clone();
+                        let (tx, rx) = async_channel::bounded(1);
+                        runtime::spawn(async move {
+                            let _ = tx.send(drain_node(&pool, &context, &name).await).await;
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(res) = rx.recv().await {
+                                let _ = this.update(cx, |this, cx| match res {
+                                    Ok(n) => this.toast(ToastKind::Success, format!("Drained {nm}"), Some(format!("Evicted {n} pods")), cx),
+                                    Err(e) => this.toast(ToastKind::Error, "Drain failed", Some(e.to_string()), cx),
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    PendingConfirmAction::HelmRollback { context, namespace, name, revision } => {
+                        let nm = name.clone();
+                        let (tx, rx) = async_channel::bounded(1);
+                        runtime::spawn(async move {
+                            let _ = tx.send(helm_rollback(&context, &namespace, &name, revision).await).await;
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(res) = rx.recv().await {
+                                let _ = this.update(cx, |this, cx| match res {
+                                    Ok(msg) => this.toast(ToastKind::Success, format!("Rolled back {nm}"), (!msg.is_empty()).then_some(msg), cx),
+                                    Err(e) => this.toast(ToastKind::Error, "Helm rollback failed", Some(e.to_string()), cx),
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    PendingConfirmAction::HelmUninstall { context, namespace, name } => {
+                        let nm = name.clone();
+                        let (tx, rx) = async_channel::bounded(1);
+                        runtime::spawn(async move {
+                            let _ = tx.send(helm_uninstall(&context, &namespace, &name).await).await;
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(res) = rx.recv().await {
+                                let _ = this.update(cx, |this, cx| match res {
+                                    Ok(msg) => this.toast(ToastKind::Success, format!("Uninstalled {nm}"), (!msg.is_empty()).then_some(msg), cx),
+                                    Err(e) => this.toast(ToastKind::Error, "Helm uninstall failed", Some(e.to_string()), cx),
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     PendingConfirmAction::Reconcile { context, namespace, spec, name } => {
                         let nm = name.clone();
                         let (tx, rx) = async_channel::bounded(1);
@@ -1990,6 +2059,30 @@ impl SkiffApp {
                                     ));
                                     cx.notify();
                                 }
+                                DetailAction::ToggleCronJobSuspend { context, namespace, name, suspend } => {
+                                    app.active_modal = Some(ActiveModal::ActionConfirm(
+                                        PendingConfirmAction::ToggleCronJobSuspend { context, namespace, name, suspend },
+                                    ));
+                                    cx.notify();
+                                }
+                                DetailAction::DrainNode { context, name } => {
+                                    app.active_modal = Some(ActiveModal::ActionConfirm(
+                                        PendingConfirmAction::DrainNode { context, name },
+                                    ));
+                                    cx.notify();
+                                }
+                                DetailAction::HelmRollback { context, namespace, name, revision } => {
+                                    app.active_modal = Some(ActiveModal::ActionConfirm(
+                                        PendingConfirmAction::HelmRollback { context, namespace, name, revision },
+                                    ));
+                                    cx.notify();
+                                }
+                                DetailAction::HelmUninstall { context, namespace, name } => {
+                                    app.active_modal = Some(ActiveModal::ActionConfirm(
+                                        PendingConfirmAction::HelmUninstall { context, namespace, name },
+                                    ));
+                                    cx.notify();
+                                }
                                 DetailAction::Reconcile { context, namespace, spec, name } => {
                                     app.active_modal = Some(ActiveModal::ActionConfirm(
                                         PendingConfirmAction::Reconcile { context, namespace, spec, name },
@@ -2142,6 +2235,11 @@ impl Render for SkiffApp {
                                 .when_some(t.message.clone(), |el, m| {
                                     el.child(div().text_size(px(11.0)).text_color(theme.text_subtle).child(m))
                                 }),
+                        )
+                        .with_animation(
+                            gpui::SharedString::from(format!("toast-in-{}", t.id)),
+                            Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                            |el, prog| el.opacity(prog).mt(px((1.0 - prog) * 8.0)),
                         ),
                 );
             }

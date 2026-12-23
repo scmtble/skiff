@@ -81,6 +81,7 @@ pub struct TextInput {
     mono: bool,
     pub theme: ThemePalette,
     pub text_size_px: f32,
+    pub placeholder_bright: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -105,12 +106,27 @@ impl TextInput {
             mono: false,
             theme,
             text_size_px: 13.5,
+            placeholder_bright: false,
         }
     }
 
     pub fn with_text_size(mut self, px: f32) -> Self {
         self.text_size_px = px;
         self
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        bright: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let next: SharedString = placeholder.into();
+        if self.placeholder != next || self.placeholder_bright != bright {
+            self.placeholder = next;
+            self.placeholder_bright = bright;
+            cx.notify();
+        }
     }
 
     pub fn value(&self) -> &str {
@@ -514,7 +530,14 @@ impl Element for TextElement {
 
         let style = window.text_style();
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), theme.text_placeholder)
+            (
+                input.placeholder.clone(),
+                if input.placeholder_bright {
+                    theme.text_default
+                } else {
+                    theme.text_placeholder
+                },
+            )
         } else {
             (SharedString::from(content), theme.text_default)
         };

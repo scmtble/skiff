@@ -8,8 +8,9 @@ use crate::ui::components::{
 };
 use crate::ui::text_input::TextInput;
 use crate::views::types::TabContent;
-use gpui::{Context, Entity, MouseButton, deferred, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Entity, MouseButton, deferred, div, ease_out_quint, prelude::*, px};
 use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 pub enum SidebarAction {
     GoHome,
@@ -473,7 +474,16 @@ pub fn render_explorer_shell(
                             theme,
                         )),
                 );
-                el.child(deferred(dd).with_priority(2))
+                el.child(
+                    deferred(
+                        dd.with_animation(
+                            "sb-ctx-dd-in",
+                            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                            |el, t| el.opacity(t).mt(px((1.0 - t) * -4.0)),
+                        ),
+                    )
+                    .with_priority(2),
+                )
             }),
     );
 
@@ -1070,7 +1080,17 @@ pub fn render_explorer_shell(
         main_col = main_col.child(tab_bar);
     }
 
-    main_col = main_col.child(div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden().child(viewport_content));
+    // Aptakube swaps view panels immediately with zero full-tree opacity fade so scrolling starts at full 120fps
+    main_col = main_col.child(
+        div()
+            .id("explorer-viewport")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(viewport_content),
+    );
 
     div()
         .id("explorer-shell-root")
@@ -1144,7 +1164,13 @@ fn render_nav_group(
         for (path, title) in items {
             list = list.child(render_nav_leaf(label, path, title, active_path, theme, on_action.clone(), cx));
         }
-        group = group.child(list);
+        group = group.child(
+            list.with_animation(
+                gpui::SharedString::from(format!("nav-grp-open-{label}")),
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(t).mt(px((1.0 - t) * -4.0)),
+            ),
+        );
     }
 
     group

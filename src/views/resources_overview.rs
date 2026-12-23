@@ -1000,6 +1000,140 @@ impl ResourcesOverviewView {
 
         body = body.child(wl_section);
 
+        // Namespaces resource consumption summary table (matching Aptakube Resources Overview `Rb`)
+        struct NsResAgg {
+            pods: usize,
+            cpu_used_m: f64,
+            has_cpu_usage: bool,
+            cpu_req_m: f64,
+            cpu_lim_m: f64,
+            mem_used_b: u64,
+            has_mem_usage: bool,
+            mem_req_b: u64,
+            mem_lim_b: u64,
+        }
+        let mut ns_agg: BTreeMap<String, NsResAgg> = BTreeMap::new();
+        for pod in &self.pods {
+            let ns_key = pod.namespace.clone().unwrap_or_else(|| "default".to_string());
+            let entry = ns_agg.entry(ns_key).or_insert(NsResAgg {
+                pods: 0,
+                cpu_used_m: 0.0,
+                has_cpu_usage: false,
+                cpu_req_m: 0.0,
+                cpu_lim_m: 0.0,
+                mem_used_b: 0,
+                has_mem_usage: false,
+                mem_req_b: 0,
+                mem_lim_b: 0,
+            });
+            entry.pods += 1;
+            if let Some(u) = pod.cpu_usage_m {
+                entry.cpu_used_m += u;
+                entry.has_cpu_usage = true;
+            }
+            if let Some(r) = pod.cpu_req_m {
+                entry.cpu_req_m += r;
+            }
+            if let Some(l) = pod.cpu_lim_m {
+                entry.cpu_lim_m += l;
+            }
+            if let Some(u) = pod.mem_usage_bytes {
+                entry.mem_used_b = entry.mem_used_b.saturating_add(u);
+                entry.has_mem_usage = true;
+            }
+            if let Some(r) = pod.mem_req_bytes {
+                entry.mem_req_b = entry.mem_req_b.saturating_add(r);
+            }
+            if let Some(l) = pod.mem_lim_bytes {
+                entry.mem_lim_b = entry.mem_lim_b.saturating_add(l);
+            }
+        }
+        if !ns_agg.is_empty() {
+            let mut ns_sorted: Vec<(String, NsResAgg)> = ns_agg.into_iter().collect();
+            ns_sorted.sort_by(|a, b| {
+                if self.sort_by == SortMetric::Cpu {
+                    b.1.cpu_used_m
+                        .partial_cmp(&a.1.cpu_used_m)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.1.cpu_req_m.partial_cmp(&a.1.cpu_req_m).unwrap_or(std::cmp::Ordering::Equal))
+                } else {
+                    b.1.mem_used_b
+                        .cmp(&a.1.mem_used_b)
+                        .then_with(|| b.1.mem_req_b.cmp(&a.1.mem_req_b))
+                }
+            });
+
+            let mut ns_card = card_container(theme).flex().flex_col().overflow_hidden().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.border_card)
+                    .text_size(px(11.5))
+                    .text_color(theme.text_subtle)
+                    .child(div().flex_1().min_w(px(150.0)).child("Namespace"))
+                    .child(div().w(px(64.0)).flex_shrink_0().text_right().child("Pods"))
+                    .child(div().w(px(108.0)).flex_shrink_0().text_right().child("CPU Usage"))
+                    .child(div().w(px(150.0)).flex_shrink_0().text_right().child("CPU Req / Lim"))
+                    .child(div().w(px(108.0)).flex_shrink_0().text_right().child("Mem Usage"))
+                    .child(div().w(px(155.0)).flex_shrink_0().text_right().child("Mem Req / Lim")),
+            );
+
+            for (ni, (ns_name, agg)) in ns_sorted.into_iter().enumerate() {
+                let cpu_u = if agg.has_cpu_usage { format_cpu(agg.cpu_used_m) } else { "–".into() };
+                let cpu_rl = format!(
+                    "{} / {}",
+                    if agg.cpu_req_m > 0.0 { format_cpu(agg.cpu_req_m) } else { "–".into() },
+                    if agg.cpu_lim_m > 0.0 { format_cpu(agg.cpu_lim_m) } else { "–".into() },
+                );
+                let mem_u = if agg.has_mem_usage { format_bytes(agg.mem_used_b) } else { "–".into() };
+                let mem_rl = format!(
+                    "{} / {}",
+                    if agg.mem_req_b > 0 { format_bytes(agg.mem_req_b) } else { "–".into() },
+                    if agg.mem_lim_b > 0 { format_bytes(agg.mem_lim_b) } else { "–".into() },
+                );
+                ns_card = ns_card.child(
+                    div()
+                        .id(("res-ns-row", ni))
+                        .flex()
+                        .items_center()
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .text_size(px(12.5))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(150.0))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_default)
+                                .child(ns_name),
+                        )
+                        .child(div().w(px(64.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_subtle).child(agg.pods.to_string()))
+                        .child(div().w(px(108.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.dataviz_cpu).child(cpu_u))
+                        .child(div().w(px(150.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_muted).child(cpu_rl))
+                        .child(div().w(px(108.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.dataviz_memory).child(mem_u))
+                        .child(div().w(px(155.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_muted).child(mem_rl)),
+                );
+            }
+
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_default).child("Namespaces"))
+                    .child(ns_card),
+            );
+        }
+
         div()
             .id("res-view-root")
             .flex()

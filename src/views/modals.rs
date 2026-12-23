@@ -13,8 +13,9 @@ use crate::views::types::{
     ActiveModal, DeleteTarget, DetailSubTab, PendingConfirmAction, SettingsTab, YAML_TEMPLATES,
     spec_icon,
 };
-use gpui::{ClipboardItem, Context, Entity, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, ClipboardItem, Context, Entity, div, ease_out_quint, prelude::*, px};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub enum ModalAction {
@@ -97,7 +98,11 @@ impl ModalState {
             cmd_scope: None,
             cmd_scope_items: Vec::new(),
             cmd_scope_loading: false,
-            create_editor: cx.new(|cx| CodeEditor::new(YAML_TEMPLATES[0].1, theme, cx)),
+            create_editor: cx.new(|cx| {
+                let mut ed = CodeEditor::new(YAML_TEMPLATES[0].1, theme, cx);
+                ed.borderless = true;
+                ed
+            }),
             pf_local_input: cx.new(|cx| TextInput::new("Auto (0)", theme, cx)),
             pf_target_input: cx.new(|cx| TextInput::new("80", theme, cx)),
             ws_name_input: cx.new(|cx| TextInput::new("Workspace name…", theme, cx)),
@@ -150,11 +155,23 @@ pub fn render_modal_overlay(
     let oa_bg = on_action.clone();
     let card_w = match modal {
         ActiveModal::Settings(_) => 820.0,
-        ActiveModal::CreateResource { .. } => 720.0,
+        ActiveModal::CreateResource { .. } => 780.0,
         ActiveModal::PortForwards { .. } => 620.0,
         ActiveModal::CommandPalette => 576.0,
         ActiveModal::Shortcuts | ActiveModal::Update => 560.0,
         _ => 480.0,
+    };
+    let modal_kind_id: u64 = match modal {
+        ActiveModal::CommandPalette => 1,
+        ActiveModal::CreateResource { .. } => 2,
+        ActiveModal::PortForwards { .. } => 3,
+        ActiveModal::Scale { .. } => 4,
+        ActiveModal::ActionConfirm(_) => 5,
+        ActiveModal::DeleteConfirm { .. } => 6,
+        ActiveModal::WorkspaceEditor { .. } => 7,
+        ActiveModal::Settings(_) => 8,
+        ActiveModal::Shortcuts => 9,
+        ActiveModal::Update => 10,
     };
 
     let inner = match modal {
@@ -197,7 +214,7 @@ pub fn render_modal_overlay(
             div()
                 .id("modal-dialog")
                 .w(px(card_w))
-                .max_h(px(640.0))
+                .max_h(px(660.0))
                 .bg(theme.bg_default)
                 .border_1()
                 .border_color(theme.border_default)
@@ -209,7 +226,17 @@ pub fn render_modal_overlay(
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
-                .child(inner),
+                .child(inner)
+                .with_animation(
+                    ("modal-dialog-in", modal_kind_id),
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
+                ),
+        )
+        .with_animation(
+            ("modal-bg-in", modal_kind_id),
+            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+            |el, t| el.opacity(t),
         )
 }
 
@@ -598,25 +625,75 @@ fn render_create_resource(
         );
     }
 
+    let p_key = crate::theme::PRIMARY_KEY_LABEL;
     div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        .p(px(16.0))
-        .child(modal_header("Create Resource", &format!("Target cluster: {ctx_name}"), theme, oa_close.clone(), cx))
-        .child(tmpl_row)
-        .child(div().h(px(340.0)).w_full().child(state.create_editor.clone()))
         .child(
             div()
                 .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(btn_ghost("cr-cancel", theme).on_click(cx.listener(move |_, _, w, cx| oa_close(ModalAction::Close, w, cx))).child("Cancel"))
+                .flex_col()
+                .gap(px(10.0))
+                .px(px(16.0))
+                .pt(px(14.0))
+                .pb(px(10.0))
+                .child(modal_header("Create Resource", &format!("Target cluster: {ctx_name}"), theme, oa_close.clone(), cx))
+                .child(tmpl_row),
+        )
+        .child(
+            div()
+                .h(px(380.0))
+                .w_full()
+                .border_t_1()
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.bg_card)
+                .child(state.create_editor.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .py(px(12.0))
                 .child(
-                    btn_primary("cr-apply", "Create / Apply", theme).on_click(cx.listener(move |this, _, w, cx| {
-                        let yaml = this.modal_state.create_editor.read(cx).value();
-                        oa_apply(ModalAction::ApplyCreateYaml { context: ctx_name.clone(), yaml }, w, cx);
-                    })),
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_subtle)
+                        .child("Multiple YAML documents can be separated with ---"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(!ctx_name.is_empty(), |el| el.child(context_pill(&ctx_name, None, theme)))
+                        .child(
+                            btn_outline("cr-cancel", "Cancel", theme)
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .text_size(px(12.5))
+                                .on_click(cx.listener(move |_, _, w, cx| oa_close(ModalAction::Close, w, cx))),
+                        )
+                        .child(
+                            btn_primary("cr-apply", "", theme)
+                                .h(px(28.0))
+                                .px(px(12.0))
+                                .gap(px(6.0))
+                                .text_size(px(12.5))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    let yaml = this.modal_state.create_editor.read(cx).value();
+                                    oa_apply(ModalAction::ApplyCreateYaml { context: ctx_name.clone(), yaml }, w, cx);
+                                }))
+                                .child("Apply")
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_on_color.opacity(0.75))
+                                        .child(format!("{p_key}↵")),
+                                ),
+                        ),
                 ),
         )
 }
@@ -856,6 +933,45 @@ fn render_action_confirm(
             "A new manual Job will be created immediately from this CronJob's jobTemplate.".to_string(),
             "Create Job".to_string(),
             false,
+        ),
+        PendingConfirmAction::ToggleCronJobSuspend { context, namespace, name, suspend } => (
+            context.clone(),
+            if *suspend { "Suspend CronJob?".to_string() } else { "Resume CronJob?".to_string() },
+            format!("{context} · {namespace}/{name}"),
+            if *suspend {
+                "Subsequent scheduled executions will be paused until resumed. Currently running jobs are unaffected.".to_string()
+            } else {
+                "Scheduled executions will resume according to this CronJob's schedule.".to_string()
+            },
+            if *suspend { "Suspend".to_string() } else { "Resume".to_string() },
+            *suspend,
+        ),
+        PendingConfirmAction::DrainNode { context, name } => (
+            context.clone(),
+            "Drain Node?".to_string(),
+            format!("{context} · {name}"),
+            "This will cordon the node and evict all non-DaemonSet pods scheduled on it.".to_string(),
+            "Drain Node".to_string(),
+            true,
+        ),
+        PendingConfirmAction::HelmRollback { context, namespace, name, revision } => (
+            context.clone(),
+            "Rollback Helm Release?".to_string(),
+            format!("{context} · {namespace}/{name}"),
+            match revision {
+                Some(r) => format!("Roll back release `{name}` to revision {r} via Helm."),
+                None => format!("Roll back release `{name}` to the previous revision via Helm."),
+            },
+            "Rollback".to_string(),
+            false,
+        ),
+        PendingConfirmAction::HelmUninstall { context, namespace, name } => (
+            context.clone(),
+            "Uninstall Helm Release?".to_string(),
+            format!("{context} · {namespace}/{name}"),
+            format!("This will permanently uninstall Helm release `{name}` and delete all resources managed by it."),
+            "Uninstall".to_string(),
+            true,
         ),
         PendingConfirmAction::Reconcile { context, namespace, spec, name } => {
             let verb = spec.supports_reconcile().unwrap_or("Sync");

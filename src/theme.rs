@@ -251,12 +251,12 @@ impl ThemePalette {
             ansi_magenta: rgb(0xa78bfa).into(),
             ansi_cyan: rgb(0x22d3ee).into(),
 
-            yaml_key: rgb(0x60a7e9).into(),
-            yaml_string: rgb(0x5ee9b5).into(),
-            yaml_number: rgb(0xffd236).into(),
-            yaml_bool: rgb(0xc4b4ff).into(),
-            yaml_comment: rgb(0x71717b).into(),
-            yaml_punctuation: rgb(0x9f9fa9).into(),
+            yaml_key: rgb(0x3dc9b0).into(),
+            yaml_string: rgb(0xce9178).into(),
+            yaml_number: rgb(0xb5cea8).into(),
+            yaml_bool: rgb(0x569cd6).into(),
+            yaml_comment: rgb(0x608b4e).into(),
+            yaml_punctuation: rgb(0xd4d4d4).into(),
         }
     }
 
@@ -343,12 +343,12 @@ impl ThemePalette {
             ansi_magenta: rgb(0x6d28d9).into(),
             ansi_cyan: rgb(0x0e7490).into(),
 
-            yaml_key: rgb(0x045bc3).into(),
-            yaml_string: rgb(0x007956).into(),
-            yaml_number: rgb(0xb75000).into(),
-            yaml_bool: rgb(0x7008e7).into(),
-            yaml_comment: rgb(0x9f9fa9).into(),
-            yaml_punctuation: rgb(0x71717b).into(),
+            yaml_key: rgb(0x008080).into(),
+            yaml_string: rgb(0x0451a5).into(),
+            yaml_number: rgb(0x098658).into(),
+            yaml_bool: rgb(0x0000ff).into(),
+            yaml_comment: rgb(0x008000).into(),
+            yaml_punctuation: rgb(0x000000).into(),
         }
     }
 
