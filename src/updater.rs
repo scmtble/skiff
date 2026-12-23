@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = match option_env!("SKIFF_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://github.com/skiffio/skiff/releases/latest/download/latest.json";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/skiffio/skiff/releases/latest";
