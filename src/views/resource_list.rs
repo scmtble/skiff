@@ -5,19 +5,22 @@ use crate::k8s::resources::{
     format_cpu_parts, workload_selector_matches,
 };
 use crate::k8s::runtime;
+use crate::preferences::MetricsRefreshInterval;
 use crate::theme::ThemePalette;
 use crate::ui::components::{
-    btn_danger, btn_ghost, btn_outline, context_pill, empty_state, icon_svg, no_window_drag,
-    status_dot, window_header_bar,
+    btn_copy_permalink, btn_danger, btn_ghost, btn_outline, btn_refresh_metrics, context_pill,
+    empty_state, icon_svg, no_window_drag, status_dot, window_header_bar,
 };
 use crate::ui::namespace_picker::{NamespacePicker, NamespacePickerEvent};
 use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::views::types::{CompareTarget, DeleteTarget, DetailSubTab};
 use gpui::{
-    ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    ScrollHandle, Subscription, UniformListScrollHandle, div, point, prelude::*, px, uniform_list,
+    Animation, AnimationExt, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, ScrollHandle, Subscription, UniformListScrollHandle, deferred, div,
+    ease_out_quint, point, prelude::*, px, uniform_list,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use tokio::task::AbortHandle;
 
 pub enum ListAction {
@@ -54,14 +57,25 @@ pub enum ListAction {
         kind: String,
         name: String,
     },
-    OpenPortForwardsModal,
-    OpenSettings,
-    CycleTheme,
     Compare(CompareTarget, CompareTarget),
     NamespacesChanged(Vec<String>),
     ColumnWidthsChanged {
         path: String,
         widths: HashMap<String, f32>,
+    },
+    HiddenColumnsChanged {
+        path: String,
+        hidden: Vec<String>,
+    },
+    SortChanged {
+        path: String,
+        column: usize,
+        ascending: bool,
+    },
+    Toast {
+        title: String,
+        message: Option<String>,
+        is_error: bool,
     },
 }
 
@@ -101,8 +115,14 @@ pub struct ResourceListView {
     cached_node_alloc: HashMap<(String, String), (usize, usize, f64, u64)>,
     cached_workload_pods: Vec<ResourceItem>,
     col_widths: HashMap<String, f32>,
+    hidden_cols: HashSet<String>,
+    col_menu_open: bool,
+    metrics_interval: MetricsRefreshInterval,
     dragging_col: Option<DraggingCol>,
     pending_col_widths_emit: Option<HashMap<String, f32>>,
+    pending_hidden_cols_emit: Option<Vec<String>>,
+    pending_sort_emit: Option<(usize, bool)>,
+    pending_toast_emit: Option<(String, Option<String>, bool)>,
     errors: HashMap<String, String>,
     abort_handles: Vec<AbortHandle>,
     scroll_handle: UniformListScrollHandle,
@@ -111,6 +131,7 @@ pub struct ResourceListView {
     focus_handle: FocusHandle,
     _watch_task: Option<gpui::Task<()>>,
     _metrics_task: Option<gpui::Task<()>>,
+    _manual_metrics_task: Option<gpui::Task<()>>,
     _sub: Subscription,
     _ns_sub: Subscription,
     pub theme: ThemePalette,
@@ -131,6 +152,7 @@ impl Focusable for ResourceListView {
 }
 
 impl ResourceListView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: ResourceSpec,
         pool: ClusterPool,
@@ -138,6 +160,9 @@ impl ResourceListView {
         namespaces: Vec<String>,
         available_namespaces: Vec<String>,
         saved_col_widths: HashMap<String, f32>,
+        saved_hidden_cols: Vec<String>,
+        saved_sort: Option<crate::preferences::TableSortPref>,
+        metrics_interval: MetricsRefreshInterval,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -166,7 +191,13 @@ impl ResourceListView {
         });
 
         let init_cols = spec.columns();
-        let (default_sort_col, default_sort_asc) = if let Some(idx) = init_cols.iter().position(|c| c.title == "Name") {
+        let (default_sort_col, default_sort_asc) = if let Some(s) = saved_sort {
+            if s.column < init_cols.len() {
+                (s.column, s.ascending)
+            } else {
+                (0, true)
+            }
+        } else if let Some(idx) = init_cols.iter().position(|c| c.title == "Name") {
             (idx, true)
         } else if let Some(idx) = init_cols.iter().position(|c| c.title == "Last Seen") {
             (idx, false)
@@ -196,8 +227,14 @@ impl ResourceListView {
             cached_node_alloc: HashMap::new(),
             cached_workload_pods: Vec::new(),
             col_widths: saved_col_widths,
+            hidden_cols: saved_hidden_cols.into_iter().collect(),
+            col_menu_open: false,
+            metrics_interval,
             dragging_col: None,
             pending_col_widths_emit: None,
+            pending_hidden_cols_emit: None,
+            pending_sort_emit: None,
+            pending_toast_emit: None,
             errors: HashMap::new(),
             abort_handles: Vec::new(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -206,6 +243,7 @@ impl ResourceListView {
             focus_handle: cx.focus_handle(),
             _watch_task: None,
             _metrics_task: None,
+            _manual_metrics_task: None,
             _sub: sub,
             _ns_sub: ns_sub,
             theme,
@@ -286,6 +324,111 @@ impl ResourceListView {
 
     fn is_workload_kind(kind: &str) -> bool {
         matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Rollout")
+    }
+
+    /// Exact Aptakube `h_` list of resource kinds that display live metrics and the Refresh Metrics button.
+    pub fn supports_metrics(kind: &str) -> bool {
+        matches!(
+            kind,
+            "Node" | "Pod" | "Deployment" | "ReplicaSet" | "StatefulSet" | "DaemonSet" | "Rollout"
+        )
+    }
+
+    pub fn set_metrics_interval(&mut self, interval: MetricsRefreshInterval, cx: &mut Context<Self>) {
+        if self.metrics_interval != interval {
+            self.metrics_interval = interval;
+            if Self::supports_metrics(&self.spec.kind) {
+                self.restart_watch(cx);
+            }
+        }
+    }
+
+    /// 1:1 Aptakube `b_` manual metrics refresh: bypasses TTL cache and reports success / partial / failure toast.
+    pub fn refresh_metrics_manual(&mut self, cx: &mut Context<Self>) {
+        if !Self::supports_metrics(&self.spec.kind) || self.contexts.is_empty() {
+            return;
+        }
+        let is_node = self.spec.kind == "Node";
+        let pool_m = self.pool.clone();
+        let ctxs_m = self.contexts.clone();
+        let (tx, rx) = async_channel::bounded(1);
+
+        runtime::spawn(async move {
+            let store = pool_m.store().clone();
+            let mut all = HashMap::new();
+            let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
+            for c in &ctxs_m {
+                if is_node {
+                    match store.fetch_node_metrics_cached_result(&pool_m, c, Duration::ZERO).await {
+                        Ok(m) => {
+                            succeeded.push(c.clone());
+                            for (k, v) in m {
+                                all.insert((c.clone(), k), (v.cpu_m, v.mem_bytes));
+                            }
+                        }
+                        Err(_) => failed.push(c.clone()),
+                    }
+                } else {
+                    match store.fetch_pod_metrics_cached_result(&pool_m, c, Duration::ZERO).await {
+                        Ok(m) => {
+                            succeeded.push(c.clone());
+                            for (k, v) in m {
+                                all.insert((c.clone(), k), (v.cpu_m, v.mem_bytes));
+                            }
+                        }
+                        Err(_) => failed.push(c.clone()),
+                    }
+                }
+            }
+            let _ = tx.send((all, succeeded, failed)).await;
+        });
+
+        self._manual_metrics_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok((metrics, succeeded, failed)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if !succeeded.is_empty() {
+                        for (k, v) in metrics {
+                            this.cached_metrics.insert(k, v);
+                        }
+                        let uids: Vec<String> = this.items_by_uid.keys().cloned().collect();
+                        for uid in uids {
+                            if let Some(mut item) = this.items_by_uid.remove(&uid) {
+                                this.apply_cached_metric(&mut item);
+                                this.items_by_uid.insert(uid, item);
+                            }
+                        }
+                        this.rebuild_filtered();
+                    }
+                    let toast = if failed.is_empty() {
+                        (
+                            "Refresh Metrics".to_string(),
+                            Some("Metrics were refreshed successfully.".to_string()),
+                            false,
+                        )
+                    } else if !succeeded.is_empty() {
+                        (
+                            "Refresh Metrics Partially Completed".to_string(),
+                            Some(format!(
+                                "Metrics were refreshed for {} cluster{}, but not for {}. Is metrics-server or prometheus-adapter running?",
+                                succeeded.len(),
+                                if succeeded.len() == 1 { "" } else { "s" },
+                                failed.join(", "),
+                            )),
+                            true,
+                        )
+                    } else {
+                        (
+                            "Refresh Metrics Failed".to_string(),
+                            Some("Is metrics-server or prometheus-adapter running?".to_string()),
+                            true,
+                        )
+                    };
+                    this.pending_toast_emit = Some(toast);
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     fn apply_cached_metric(&self, item: &mut ResourceItem) {
@@ -535,7 +678,8 @@ impl ResourceListView {
             }
         }));
 
-        if is_pod || is_node || is_workload {
+        if (is_pod || is_node || is_workload) && self.metrics_interval.duration().is_some() {
+            let poll_dur = self.metrics_interval.duration().unwrap();
             let pool_m = self.pool.clone();
             let ctxs_m = self.contexts.clone();
             let (mtx, mrx) = async_channel::bounded(4);
@@ -544,9 +688,9 @@ impl ResourceListView {
                 let mut first = true;
                 loop {
                     let max_age = if first && !force_resync {
-                        std::time::Duration::from_secs(10)
+                        poll_dur.min(Duration::from_secs(10))
                     } else {
-                        std::time::Duration::from_secs(0)
+                        Duration::ZERO
                     };
                     first = false;
                     let mut all = HashMap::new();
@@ -566,7 +710,7 @@ impl ResourceListView {
                     if mtx.send(all).await.is_err() {
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    tokio::time::sleep(poll_dur).await;
                 }
             });
             self.abort_handles.push(m_handle.abort_handle());
@@ -661,7 +805,9 @@ impl ResourceListView {
     ) {
         match event.keystroke.key.as_str() {
             "escape" => {
-                if self.row_menu.is_some() {
+                if self.col_menu_open {
+                    self.col_menu_open = false;
+                } else if self.row_menu.is_some() {
                     self.row_menu = None;
                 } else {
                     self.selected_uids.clear();
@@ -719,12 +865,12 @@ impl ResourceListView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_view(
         &mut self,
         multi_cluster: bool,
         sidebar_width: f32,
         top_offset: f32,
-        active_pf_count: usize,
         theme: &ThemePalette,
         window: &mut gpui::Window,
         on_action: impl Fn(ListAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
@@ -743,14 +889,38 @@ impl ResourceListView {
                 oa(ListAction::ColumnWidthsChanged { path, widths }, w, cx);
             });
         }
+        if let Some(hidden) = self.pending_hidden_cols_emit.take() {
+            let oa = on_action.clone();
+            let path = self.spec.path.clone();
+            window.defer(cx, move |w, cx| {
+                oa(ListAction::HiddenColumnsChanged { path, hidden }, w, cx);
+            });
+        }
+        if let Some((column, ascending)) = self.pending_sort_emit.take() {
+            let oa = on_action.clone();
+            let path = self.spec.path.clone();
+            window.defer(cx, move |w, cx| {
+                oa(ListAction::SortChanged { path, column, ascending }, w, cx);
+            });
+        }
+        if let Some((title, message, is_error)) = self.pending_toast_emit.take() {
+            let oa = on_action.clone();
+            window.defer(cx, move |w, cx| {
+                oa(ListAction::Toast { title, message, is_error }, w, cx);
+            });
+        }
 
-        // Auto-hide Namespace column when single namespace selected
+        // Auto-hide Namespace column when single namespace selected, and respect Column Settings hidden toggles
         let hide_ns_col = self.spec.namespaced && self.namespaces.len() == 1;
         let all_cols = self.spec.columns();
         let visible_cols: Vec<(usize, _, f32)> = all_cols
-            .into_iter()
+            .iter()
+            .cloned()
             .enumerate()
-            .filter(|(_, c)| !(hide_ns_col && c.title == "Namespace"))
+            .filter(|(_, c)| {
+                !(hide_ns_col && c.title == "Namespace")
+                    && (c.title == "Name" || !self.hidden_cols.contains(c.title))
+            })
             .map(|(idx, c)| {
                 let w = self.effective_col_width(c.title, c.width);
                 (idx, c, w)
@@ -782,12 +952,175 @@ impl ResourceListView {
             format!("{total} {noun}")
         };
 
-        let oa_set = on_action.clone();
-        let oa_theme = on_action.clone();
-        let oa_pf = on_action.clone();
+        let oa_perm = on_action.clone();
         let oa_key = on_action.clone();
+        let show_refresh_metrics = Self::supports_metrics(&self.spec.kind);
+        let permalink = format!(
+            "skiff://new_window/explore/{}/{}/{}",
+            self.contexts.join(","),
+            if self.namespaces.is_empty() {
+                "_".to_string()
+            } else {
+                self.namespaces.join(",")
+            },
+            self.spec.path
+        );
 
-        // Compact top toolbar: [NamespacePicker] [Filter... ?] [● 1 Node] ... [Delete] [Sliders | Theme | PortForwards]
+        let has_col_overrides = !self.hidden_cols.is_empty() || !self.col_widths.is_empty();
+        let mut col_settings_wrap = div().relative().child(
+            btn_ghost("list-tb-columns", theme)
+                .size(px(28.0))
+                .p_0()
+                .when(self.col_menu_open, |el| el.bg(theme.bg_hover))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.col_menu_open = !this.col_menu_open;
+                    this.row_menu = None;
+                    cx.notify();
+                }))
+                .child(icon_svg("icons/adjustments-horizontal.svg", 17.0, theme.icon_muted)),
+        );
+
+        if self.col_menu_open {
+            let mut pop = div()
+                .id("list-col-settings-pop")
+                .occlude()
+                .absolute()
+                .top(px(34.0))
+                .right_0()
+                .w(px(224.0))
+                .rounded(px(8.0))
+                .bg(theme.bg_default)
+                .border_1()
+                .border_color(theme.border_default)
+                .shadow_lg()
+                .p(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_subtle)
+                        .child("Columns"),
+                );
+
+            let mut col_list = div().w_full().flex().flex_col().gap(px(1.0));
+            for (ci, col) in all_cols.iter().enumerate() {
+                if hide_ns_col && col.title == "Namespace" {
+                    continue;
+                }
+                let is_locked_name = col.title == "Name";
+                let is_vis = is_locked_name || !self.hidden_cols.contains(col.title);
+                let title_str = col.title.to_string();
+                col_list = col_list.child(
+                    div()
+                        .id(("col-vis-opt", ci))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(6.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .when(!is_locked_name, |el| {
+                            el.hover(|s| s.bg(theme.bg_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.hidden_cols.remove(&title_str) {
+                                        this.hidden_cols.insert(title_str.clone());
+                                    }
+                                    let mut hidden: Vec<String> = this.hidden_cols.iter().cloned().collect();
+                                    hidden.sort();
+                                    this.pending_hidden_cols_emit = Some(hidden);
+                                    cx.notify();
+                                }))
+                        })
+                        .child(
+                            div()
+                                .size(px(14.0))
+                                .rounded(px(3.5))
+                                .border_1()
+                                .border_color(if is_vis {
+                                    if is_locked_name { theme.border_strong } else { theme.brand_500 }
+                                } else {
+                                    theme.border_strong
+                                })
+                                .bg(if is_vis {
+                                    if is_locked_name { theme.bg_muted } else { theme.brand_600 }
+                                } else {
+                                    theme.transparent()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .when(is_vis, |el| {
+                                    el.child(icon_svg(
+                                        "icons/check.svg",
+                                        9.5,
+                                        if is_locked_name { theme.icon_muted } else { theme.text_on_color },
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(if is_locked_name { theme.text_subtle } else { theme.text_default })
+                                .child(col.title),
+                        ),
+                );
+            }
+            pop = pop.child(
+                div()
+                    .id("list-col-settings-scroll")
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .child(col_list),
+            );
+            if has_col_overrides {
+                pop = pop
+                    .child(div().h(px(1.0)).my(px(4.0)).bg(theme.border_subtle))
+                    .child(
+                        div()
+                            .id("list-col-reset")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .text_color(theme.brand_400)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.hidden_cols.clear();
+                                this.col_widths.clear();
+                                this.pending_hidden_cols_emit = Some(Vec::new());
+                                this.pending_col_widths_emit = Some(HashMap::new());
+                                this.col_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child("Reset to Default"),
+                    );
+            }
+            col_settings_wrap = col_settings_wrap.child(
+                deferred(
+                    pop.with_animation(
+                        "list-col-pop-in",
+                        Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).mt(px((1.0 - t) * -4.0)),
+                    ),
+                )
+                .with_priority(2),
+            );
+        }
+
+        // 1:1 Aptakube top toolbar (`xR`): [NamespacePicker] [Filter... ?] [● N Kind] ... [Compare/Delete] [Columns | RefreshMetrics? | Permalink]
         let toolbar = window_header_bar(
             div()
                 .flex()
@@ -937,34 +1270,30 @@ impl ResourceListView {
                     .flex()
                     .items_center()
                     .gap(px(2.0))
+                    .child(col_settings_wrap)
+                    .when(show_refresh_metrics, |el| {
+                        el.child(
+                            btn_refresh_metrics("list-tb-refresh-metrics", theme)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_metrics_manual(cx);
+                                })),
+                        )
+                    })
                     .child(
-                        btn_ghost("list-tb-settings", theme)
-                            .size(px(28.0))
-                            .p_0()
-                            .on_click(cx.listener(move |_, _, w, cx| oa_set(ListAction::OpenSettings, w, cx)))
-                            .child(icon_svg("icons/sliders.svg", 16.0, theme.icon_muted)),
-                    )
-                    .child(
-                        btn_ghost("list-tb-theme", theme)
-                            .size(px(28.0))
-                            .p_0()
-                            .on_click(cx.listener(move |_, _, w, cx| oa_theme(ListAction::CycleTheme, w, cx)))
-                            .child(icon_svg(
-                                if theme.is_dark { "icons/moon.svg" } else { "icons/sun.svg" },
-                                16.0,
-                                theme.icon_muted,
-                            )),
-                    )
-                    .child(
-                        btn_ghost("list-tb-pf", theme)
-                            .size(px(28.0))
-                            .p_0()
-                            .on_click(cx.listener(move |_, _, w, cx| oa_pf(ListAction::OpenPortForwardsModal, w, cx)))
-                            .child(icon_svg(
-                                "icons/plug.svg",
-                                16.0,
-                                if active_pf_count > 0 { theme.success_icon } else { theme.icon_muted },
-                            )),
+                        btn_copy_permalink("list-tb-permalink", theme).on_click(cx.listener(
+                            move |_, _, w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(permalink.clone()));
+                                oa_perm(
+                                    ListAction::Toast {
+                                        title: "Permalink copied to clipboard".into(),
+                                        message: None,
+                                        is_error: false,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            },
+                        )),
                     ),
             );
 
@@ -1076,6 +1405,7 @@ impl ResourceListView {
                         this.sort_col = ci;
                         this.sort_asc = true;
                     }
+                    this.pending_sort_emit = Some((this.sort_col, this.sort_asc));
                     this.rebuild_filtered();
                     cx.notify();
                 }));
@@ -1157,7 +1487,7 @@ impl ResourceListView {
             )
             .into_any_element()
         } else {
-            uniform_list(
+            let mut ulist = uniform_list(
                 "resource-list-uniform",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
@@ -1555,8 +1885,9 @@ impl ResourceListView {
             )
             .flex_1()
             .min_h_0()
-            .track_scroll(&self.scroll_handle)
-            .into_any_element()
+            .track_scroll(&self.scroll_handle);
+            ulist.style().restrict_scroll_to_axis = Some(true);
+            ulist.into_any_element()
         };
 
         // Right-click row context menu
@@ -1735,8 +2066,9 @@ impl ResourceListView {
                 this.handle_table_key(ev, w, &oa_key, cx);
             }))
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.row_menu.is_some() {
+                if this.row_menu.is_some() || this.col_menu_open {
                     this.row_menu = None;
+                    this.col_menu_open = false;
                     cx.notify();
                 }
                 this.ns_picker.update(cx, |p, cx| {

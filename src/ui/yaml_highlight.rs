@@ -104,11 +104,16 @@ fn highlight_value(
     let (value_part, comment_part) = split_trailing_comment(trimmed);
     let v_trim = value_part.trim_end();
     if !v_trim.is_empty() {
-        let color = if v_trim.starts_with('"') || v_trim.starts_with('\'') {
+        let color = if v_trim == "{}" || v_trim == "[]" {
+            theme.yaml_punctuation
+        } else if v_trim.starts_with('"') || v_trim.starts_with('\'') {
             theme.yaml_string
-        } else if matches!(v_trim, "true" | "false" | "null" | "~" | "True" | "False" | "Null") {
+        } else if matches!(
+            v_trim,
+            "true" | "True" | "TRUE" | "false" | "False" | "FALSE" | "null" | "Null" | "NULL" | "~"
+        ) {
             theme.yaml_bool
-        } else if v_trim.parse::<f64>().is_ok() {
+        } else if v_trim.parse::<f64>().is_ok() || looks_like_yaml_date(v_trim) {
             theme.yaml_number
         } else {
             theme.yaml_string
@@ -151,6 +156,21 @@ fn split_trailing_comment(s: &str) -> (&str, Option<usize>) {
         }
     }
     (s, None)
+}
+
+fn looks_like_yaml_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
 }
 
 #[cfg(test)]

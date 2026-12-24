@@ -5,14 +5,16 @@ use crate::k8s::resources::{
 };
 use crate::k8s::runtime;
 use crate::k8s::watcher::{NodeMetric, PodMetric};
+use crate::preferences::MetricsRefreshInterval;
 use crate::theme::ThemePalette;
 use crate::ui::components::{
-    btn_ghost, card_container, context_pill, empty_state, icon_svg, progress_bar,
-    window_header_bar,
+    btn_copy_permalink, btn_refresh_metrics, card_container, context_pill, empty_state, icon_svg,
+    progress_bar, window_header_bar,
 };
 use crate::ui::namespace_picker::{NamespacePicker, NamespacePickerEvent};
-use gpui::{Context, Entity, Subscription, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, Entity, Subscription, div, prelude::*, px};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,11 @@ pub enum ResourcesAction {
         namespace: Option<String>,
         name: String,
     },
+    Toast {
+        title: String,
+        message: Option<String>,
+        is_error: bool,
+    },
 }
 
 pub struct ResourcesOverviewView {
@@ -104,6 +111,8 @@ pub struct ResourcesOverviewView {
     namespaces: Vec<String>,
     ns_picker: Entity<NamespacePicker>,
     pending_ns_emit: Option<Vec<String>>,
+    pending_toast_emit: Option<(String, Option<String>, bool)>,
+    metrics_interval: MetricsRefreshInterval,
     loading: bool,
     filter: WorkloadFilter,
     threshold_pct: u32,
@@ -116,6 +125,7 @@ pub struct ResourcesOverviewView {
     watch_abort: Option<AbortHandle>,
     _sub: Subscription,
     _task: Option<gpui::Task<()>>,
+    _manual_metrics_task: Option<gpui::Task<()>>,
 }
 
 impl Drop for ResourcesOverviewView {
@@ -132,6 +142,7 @@ impl ResourcesOverviewView {
         contexts: Vec<String>,
         namespaces: Vec<String>,
         available_namespaces: Vec<String>,
+        metrics_interval: MetricsRefreshInterval,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -149,6 +160,8 @@ impl ResourcesOverviewView {
             namespaces,
             ns_picker,
             pending_ns_emit: None,
+            pending_toast_emit: None,
+            metrics_interval,
             loading: true,
             filter,
             threshold_pct: filter.default_threshold(),
@@ -161,6 +174,7 @@ impl ResourcesOverviewView {
             watch_abort: None,
             _sub: sub,
             _task: None,
+            _manual_metrics_task: None,
         };
         view.start_watch(false, cx);
         view
@@ -192,8 +206,100 @@ impl ResourcesOverviewView {
         }
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.start_watch(true, cx);
+    pub fn set_metrics_interval(&mut self, interval: MetricsRefreshInterval, cx: &mut Context<Self>) {
+        if self.metrics_interval != interval {
+            self.metrics_interval = interval;
+            self.start_watch(false, cx);
+        }
+    }
+
+    /// 1:1 Aptakube `b_` manual metrics refresh for Resources Overview.
+    pub fn refresh_metrics_manual(&mut self, cx: &mut Context<Self>) {
+        if self.contexts.is_empty() {
+            return;
+        }
+        let pool = self.pool.clone();
+        let contexts = self.contexts.clone();
+        let namespaces = self.namespaces.clone();
+        let (tx, rx) = async_channel::bounded(1);
+
+        runtime::spawn(async move {
+            let store = pool.store().clone();
+            let node_spec = find_spec_by_path("v1/Node", &[]).unwrap();
+            let pod_spec = find_spec_by_path("v1/Pod", &[]).unwrap();
+            let mut raw_nodes = HashMap::new();
+            let mut raw_pods = HashMap::new();
+            let mut nm_map = HashMap::new();
+            let mut pm_map = HashMap::new();
+            let mut succeeded = Vec::new();
+            let mut failed = Vec::new();
+            for c in &contexts {
+                if let Some(v) = store.query(c, &[], &node_spec) {
+                    raw_nodes.insert(c.clone(), v);
+                }
+                if let Some(v) = store.query(c, &namespaces, &pod_spec) {
+                    raw_pods.insert(c.clone(), v);
+                }
+                let (nm_res, pm_res) = tokio::join!(
+                    store.fetch_node_metrics_cached_result(&pool, c, Duration::ZERO),
+                    store.fetch_pod_metrics_cached_result(&pool, c, Duration::ZERO),
+                );
+                let mut ok_any = false;
+                if let Ok(nm) = nm_res {
+                    nm_map.insert(c.clone(), nm);
+                    ok_any = true;
+                }
+                if let Ok(pm) = pm_res {
+                    pm_map.insert(c.clone(), pm);
+                    ok_any = true;
+                }
+                if ok_any {
+                    succeeded.push(c.clone());
+                } else {
+                    failed.push(c.clone());
+                }
+            }
+            let (nu, ap, hm) = Self::build_overview(&contexts, &raw_nodes, &raw_pods, &nm_map, &pm_map);
+            let _ = tx.send((nu, ap, hm, succeeded, failed)).await;
+        });
+
+        self._manual_metrics_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok((nodes, pods, has_metrics, succeeded, failed)) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if !succeeded.is_empty() {
+                        this.nodes = nodes;
+                        this.pods = pods;
+                        this.has_metrics = has_metrics;
+                    }
+                    let toast = if failed.is_empty() {
+                        (
+                            "Refresh Metrics".to_string(),
+                            Some("Metrics were refreshed successfully.".to_string()),
+                            false,
+                        )
+                    } else if !succeeded.is_empty() {
+                        (
+                            "Refresh Metrics Partially Completed".to_string(),
+                            Some(format!(
+                                "Metrics were refreshed for {} cluster{}, but not for {}. Is metrics-server or prometheus-adapter running?",
+                                succeeded.len(),
+                                if succeeded.len() == 1 { "" } else { "s" },
+                                failed.join(", "),
+                            )),
+                            true,
+                        )
+                    } else {
+                        (
+                            "Refresh Metrics Failed".to_string(),
+                            Some("Is metrics-server or prometheus-adapter running?".to_string()),
+                            true,
+                        )
+                    };
+                    this.pending_toast_emit = Some(toast);
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     fn build_overview(
@@ -300,6 +406,7 @@ impl ResourcesOverviewView {
         let pool = self.pool.clone();
         let contexts = self.contexts.clone();
         let namespaces = self.namespaces.clone();
+        let poll_dur = self.metrics_interval.duration();
         let (tx, rx) = async_channel::bounded::<(Vec<NodeUsage>, Vec<ResourceItem>, bool, bool)>(4);
 
         let handle = runtime::spawn(async move {
@@ -327,18 +434,20 @@ impl ResourcesOverviewView {
 
             let mut nm_map = HashMap::new();
             let mut pm_map = HashMap::new();
-            let initial_age = if force_resync {
-                std::time::Duration::from_secs(0)
-            } else {
-                std::time::Duration::from_secs(10)
-            };
-            for c in &contexts {
-                let (nm, pm) = tokio::join!(
-                    store.fetch_node_metrics_cached(&pool, c, initial_age),
-                    store.fetch_pod_metrics_cached(&pool, c, initial_age),
-                );
-                nm_map.insert(c.clone(), nm);
-                pm_map.insert(c.clone(), pm);
+            if poll_dur.is_some() || force_resync {
+                let initial_age = if force_resync {
+                    Duration::ZERO
+                } else {
+                    poll_dur.unwrap_or(Duration::from_secs(15)).min(Duration::from_secs(10))
+                };
+                for c in &contexts {
+                    let (nm, pm) = tokio::join!(
+                        store.fetch_node_metrics_cached(&pool, c, initial_age),
+                        store.fetch_pod_metrics_cached(&pool, c, initial_age),
+                    );
+                    nm_map.insert(c.clone(), nm);
+                    pm_map.insert(c.clone(), pm);
+                }
             }
 
             let snapshot = |node_subs: &[WatchSubscription],
@@ -369,7 +478,7 @@ impl ResourcesOverviewView {
                 return;
             }
 
-            let mut metrics_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut metrics_tick = tokio::time::interval(poll_dur.unwrap_or(Duration::from_secs(3600)));
             metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             metrics_tick.tick().await; // consume immediate tick
 
@@ -381,11 +490,14 @@ impl ResourcesOverviewView {
                     ok = wait_any_change(&mut pod_subs) => {
                         if !ok { break; }
                     }
-                    _ = metrics_tick.tick() => {
+                    _ = metrics_tick.tick(), if poll_dur.is_some() => {
+                        let poll_age = poll_dur
+                            .unwrap_or(Duration::from_secs(15))
+                            .min(Duration::from_secs(10));
                         for c in &contexts {
                             let (nm, pm) = tokio::join!(
-                                store.fetch_node_metrics_cached(&pool, c, std::time::Duration::from_secs(10)),
-                                store.fetch_pod_metrics_cached(&pool, c, std::time::Duration::from_secs(10)),
+                                store.fetch_node_metrics_cached(&pool, c, poll_age),
+                                store.fetch_pod_metrics_cached(&pool, c, poll_age),
                             );
                             nm_map.insert(c.clone(), nm);
                             pm_map.insert(c.clone(), pm);
@@ -508,6 +620,23 @@ impl ResourcesOverviewView {
                 oa(ResourcesAction::NamespacesChanged(nss), w, cx);
             });
         }
+        if let Some((title, message, is_error)) = self.pending_toast_emit.take() {
+            let oa = on_action.clone();
+            window.defer(cx, move |w, cx| {
+                oa(ResourcesAction::Toast { title, message, is_error }, w, cx);
+            });
+        }
+
+        let oa_perm = on_action.clone();
+        let permalink = format!(
+            "skiff://new_window/explore/{}/{}/resources",
+            self.contexts.join(","),
+            if self.namespaces.is_empty() {
+                "_".to_string()
+            } else {
+                self.namespaces.join(",")
+            },
+        );
 
         let header = window_header_bar(
             div()
@@ -531,10 +660,33 @@ impl ResourcesOverviewView {
                     }),
             )
             .child(
-                btn_ghost("res-refresh", theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                    .child(icon_svg("icons/refresh.svg", 13.0, theme.icon_default))
-                    .child("Refresh"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        btn_refresh_metrics("res-refresh-metrics", theme).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.refresh_metrics_manual(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        btn_copy_permalink("res-permalink", theme).on_click(cx.listener(
+                            move |_, _, w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(permalink.clone()));
+                                oa_perm(
+                                    ResourcesAction::Toast {
+                                        title: "Permalink copied to clipboard".into(),
+                                        message: None,
+                                        is_error: false,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
             );
 
         let mut body = div()
@@ -999,6 +1151,140 @@ impl ResourcesOverviewView {
             .child(wl_card);
 
         body = body.child(wl_section);
+
+        // Namespaces resource consumption summary table (matching Aptakube Resources Overview `Rb`)
+        struct NsResAgg {
+            pods: usize,
+            cpu_used_m: f64,
+            has_cpu_usage: bool,
+            cpu_req_m: f64,
+            cpu_lim_m: f64,
+            mem_used_b: u64,
+            has_mem_usage: bool,
+            mem_req_b: u64,
+            mem_lim_b: u64,
+        }
+        let mut ns_agg: BTreeMap<String, NsResAgg> = BTreeMap::new();
+        for pod in &self.pods {
+            let ns_key = pod.namespace.clone().unwrap_or_else(|| "default".to_string());
+            let entry = ns_agg.entry(ns_key).or_insert(NsResAgg {
+                pods: 0,
+                cpu_used_m: 0.0,
+                has_cpu_usage: false,
+                cpu_req_m: 0.0,
+                cpu_lim_m: 0.0,
+                mem_used_b: 0,
+                has_mem_usage: false,
+                mem_req_b: 0,
+                mem_lim_b: 0,
+            });
+            entry.pods += 1;
+            if let Some(u) = pod.cpu_usage_m {
+                entry.cpu_used_m += u;
+                entry.has_cpu_usage = true;
+            }
+            if let Some(r) = pod.cpu_req_m {
+                entry.cpu_req_m += r;
+            }
+            if let Some(l) = pod.cpu_lim_m {
+                entry.cpu_lim_m += l;
+            }
+            if let Some(u) = pod.mem_usage_bytes {
+                entry.mem_used_b = entry.mem_used_b.saturating_add(u);
+                entry.has_mem_usage = true;
+            }
+            if let Some(r) = pod.mem_req_bytes {
+                entry.mem_req_b = entry.mem_req_b.saturating_add(r);
+            }
+            if let Some(l) = pod.mem_lim_bytes {
+                entry.mem_lim_b = entry.mem_lim_b.saturating_add(l);
+            }
+        }
+        if !ns_agg.is_empty() {
+            let mut ns_sorted: Vec<(String, NsResAgg)> = ns_agg.into_iter().collect();
+            ns_sorted.sort_by(|a, b| {
+                if self.sort_by == SortMetric::Cpu {
+                    b.1.cpu_used_m
+                        .partial_cmp(&a.1.cpu_used_m)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.1.cpu_req_m.partial_cmp(&a.1.cpu_req_m).unwrap_or(std::cmp::Ordering::Equal))
+                } else {
+                    b.1.mem_used_b
+                        .cmp(&a.1.mem_used_b)
+                        .then_with(|| b.1.mem_req_b.cmp(&a.1.mem_req_b))
+                }
+            });
+
+            let mut ns_card = card_container(theme).flex().flex_col().overflow_hidden().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(32.0))
+                    .px(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.border_card)
+                    .text_size(px(11.5))
+                    .text_color(theme.text_subtle)
+                    .child(div().flex_1().min_w(px(150.0)).child("Namespace"))
+                    .child(div().w(px(64.0)).flex_shrink_0().text_right().child("Pods"))
+                    .child(div().w(px(108.0)).flex_shrink_0().text_right().child("CPU Usage"))
+                    .child(div().w(px(150.0)).flex_shrink_0().text_right().child("CPU Req / Lim"))
+                    .child(div().w(px(108.0)).flex_shrink_0().text_right().child("Mem Usage"))
+                    .child(div().w(px(155.0)).flex_shrink_0().text_right().child("Mem Req / Lim")),
+            );
+
+            for (ni, (ns_name, agg)) in ns_sorted.into_iter().enumerate() {
+                let cpu_u = if agg.has_cpu_usage { format_cpu(agg.cpu_used_m) } else { "–".into() };
+                let cpu_rl = format!(
+                    "{} / {}",
+                    if agg.cpu_req_m > 0.0 { format_cpu(agg.cpu_req_m) } else { "–".into() },
+                    if agg.cpu_lim_m > 0.0 { format_cpu(agg.cpu_lim_m) } else { "–".into() },
+                );
+                let mem_u = if agg.has_mem_usage { format_bytes(agg.mem_used_b) } else { "–".into() };
+                let mem_rl = format!(
+                    "{} / {}",
+                    if agg.mem_req_b > 0 { format_bytes(agg.mem_req_b) } else { "–".into() },
+                    if agg.mem_lim_b > 0 { format_bytes(agg.mem_lim_b) } else { "–".into() },
+                );
+                ns_card = ns_card.child(
+                    div()
+                        .id(("res-ns-row", ni))
+                        .flex()
+                        .items_center()
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .text_size(px(12.5))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(150.0))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_default)
+                                .child(ns_name),
+                        )
+                        .child(div().w(px(64.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_subtle).child(agg.pods.to_string()))
+                        .child(div().w(px(108.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.dataviz_cpu).child(cpu_u))
+                        .child(div().w(px(150.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_muted).child(cpu_rl))
+                        .child(div().w(px(108.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.dataviz_memory).child(mem_u))
+                        .child(div().w(px(155.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_muted).child(mem_rl)),
+                );
+            }
+
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_default).child("Namespaces"))
+                    .child(ns_card),
+            );
+        }
 
         div()
             .id("res-view-root")

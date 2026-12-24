@@ -1,7 +1,9 @@
 use crate::k8s::contexts::ClusterPool;
 use crate::k8s::resources::{ResourceItem, ResourceSpec};
 use crate::k8s::runtime;
-use crate::k8s::watcher::{NodeMetric, PodMetric, fetch_node_metrics, fetch_pod_metrics};
+use crate::k8s::watcher::{
+    NodeMetric, PodMetric, fetch_node_metrics_result, fetch_pod_metrics_result,
+};
 use futures::StreamExt;
 use kube::api::{Api, DynamicObject};
 use kube::runtime::watcher::{Config as WatcherConfig, Event as WatchEvent, watcher};
@@ -57,11 +59,43 @@ impl ResourceBucket {
         }
     }
 
+    fn is_helm_release(item: &ResourceItem) -> bool {
+        item.api_version == "helm/v1" && item.kind == "Release"
+    }
+
+    fn helm_revision(item: &ResourceItem) -> i64 {
+        item.columns
+            .get(2)
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| item.labels.get("version").and_then(|s| s.parse::<i64>().ok()))
+            .unwrap_or(0)
+    }
+
     /// Aptakube `qF.add()` semantics:
     /// - Guard against stale terminating objects with an older creationTimestamp overwriting a recreated object.
     /// - Preserve cached live metrics & node allocations when updating an existing UID.
+    /// - For Helm Releases (`helm/v1/Release`), keep all revision Secrets in `items_by_uid` for the History tab
+    ///   while keeping `name_index` pointing to the highest revision.
     fn upsert(&mut self, mut item: ResourceItem) {
         let name_key = (item.namespace.clone(), item.name.clone());
+        if Self::is_helm_release(&item) {
+            let incoming_rev = Self::helm_revision(&item);
+            let update_latest = match self
+                .name_index
+                .get(&name_key)
+                .and_then(|uid| self.items_by_uid.get(uid))
+            {
+                Some(existing) => {
+                    existing.uid == item.uid || incoming_rev >= Self::helm_revision(existing)
+                }
+                None => true,
+            };
+            if update_latest {
+                self.name_index.insert(name_key, item.uid.clone());
+            }
+            self.items_by_uid.insert(item.uid.clone(), item);
+            return;
+        }
         if let Some(existing_uid) = self.name_index.get(&name_key).cloned() {
             if existing_uid != item.uid {
                 let incoming_terminating = item.raw.pointer("/metadata/deletionTimestamp").is_some();
@@ -84,9 +118,22 @@ impl ResourceBucket {
     /// Aptakube `qF.removeByName()` / UID-safe deletion: only removes matching UID.
     fn delete_uid(&mut self, uid: &str) {
         if let Some(removed) = self.items_by_uid.remove(uid) {
-            let name_key = (removed.namespace, removed.name);
+            let name_key = (removed.namespace.clone(), removed.name.clone());
             if self.name_index.get(&name_key).map(|u| u.as_str()) == Some(uid) {
-                self.name_index.remove(&name_key);
+                if Self::is_helm_release(&removed) {
+                    if let Some(best) = self
+                        .items_by_uid
+                        .values()
+                        .filter(|i| i.namespace == removed.namespace && i.name == removed.name)
+                        .max_by_key(|i| Self::helm_revision(i))
+                    {
+                        self.name_index.insert(name_key, best.uid.clone());
+                    } else {
+                        self.name_index.remove(&name_key);
+                    }
+                } else {
+                    self.name_index.remove(&name_key);
+                }
             }
         }
     }
@@ -101,17 +148,58 @@ impl ResourceBucket {
                 Self::preserve_runtime_fields(prev, &mut item);
             }
             let name_key = (item.namespace.clone(), item.name.clone());
-            self.name_index.insert(name_key, item.uid.clone());
+            if Self::is_helm_release(&item) {
+                let incoming_rev = Self::helm_revision(&item);
+                let update_latest = match self
+                    .name_index
+                    .get(&name_key)
+                    .and_then(|uid| self.items_by_uid.get(uid))
+                {
+                    Some(existing) => incoming_rev >= Self::helm_revision(existing),
+                    None => true,
+                };
+                if update_latest {
+                    self.name_index.insert(name_key, item.uid.clone());
+                }
+            } else {
+                self.name_index.insert(name_key, item.uid.clone());
+            }
             self.items_by_uid.insert(item.uid.clone(), item);
         }
     }
 
     fn filtered_items(&self, namespaces: &[String], is_namespaced: bool) -> Vec<ResourceItem> {
+        // For Helm Releases, deduplicate to only the latest revision per (namespace, release_name),
+        // matching Aptakube's `helm/v1/Release` list view while keeping all revisions for History.
+        if self.items_by_uid.values().next().is_some_and(Self::is_helm_release) {
+            return self
+                .name_index
+                .values()
+                .filter_map(|uid| self.items_by_uid.get(uid))
+                .filter(|item| matches_ns(item, namespaces, is_namespaced))
+                .cloned()
+                .collect();
+        }
         self.items_by_uid
             .values()
             .filter(|item| matches_ns(item, namespaces, is_namespaced))
             .cloned()
             .collect()
+    }
+
+    fn all_revisions_for_name(&self, namespace: Option<&str>, name: &str) -> Vec<ResourceItem> {
+        let mut revs: Vec<ResourceItem> = self
+            .items_by_uid
+            .values()
+            .filter(|i| i.name == name && i.namespace.as_deref() == namespace)
+            .cloned()
+            .collect();
+        revs.sort_by(|a, b| {
+            Self::helm_revision(b)
+                .cmp(&Self::helm_revision(a))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        revs
     }
 
     fn get_by_name(&self, namespace: Option<&str>, name: &str) -> Option<ResourceItem> {
@@ -156,6 +244,10 @@ impl WatchSubscription {
 
     pub fn get_by_name(&self, namespace: Option<&str>, name: &str) -> Option<ResourceItem> {
         self.store.get_for_key(&self.key, namespace, name)
+    }
+
+    pub fn all_revisions_for_name(&self, namespace: Option<&str>, name: &str) -> Vec<ResourceItem> {
+        self.store.all_revisions_for_key(&self.key, namespace, name)
     }
 
     pub fn status(&self) -> StreamStatus {
@@ -404,6 +496,56 @@ impl ResourceStore {
         None
     }
 
+    fn all_revisions_for_key(
+        &self,
+        key: &StreamKey,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Vec<ResourceItem> {
+        let bucket = {
+            let streams = self.streams.lock().unwrap();
+            streams.get(key).map(|e| Arc::clone(&e.bucket))
+        };
+        if let Some(b) = bucket {
+            if let Ok(guard) = b.read() {
+                return guard.all_revisions_for_name(namespace, name);
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn query_revisions(
+        &self,
+        context: &str,
+        spec: &ResourceSpec,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Vec<ResourceItem> {
+        let cluster_key = StreamKey {
+            context: context.to_string(),
+            spec_path: spec.path.clone(),
+            scope_ns: None,
+        };
+        let ns_key = namespace.filter(|_| spec.namespaced).map(|ns| StreamKey {
+            context: context.to_string(),
+            spec_path: spec.path.clone(),
+            scope_ns: Some(ns.to_string()),
+        });
+        let active_bucket = {
+            let streams = self.streams.lock().unwrap();
+            streams
+                .get(&cluster_key)
+                .or_else(|| ns_key.as_ref().and_then(|k| streams.get(k)))
+                .map(|e| Arc::clone(&e.bucket))
+        };
+        if let Some(b) = active_bucket {
+            if let Ok(guard) = b.read() {
+                return guard.all_revisions_for_name(namespace, name);
+            }
+        }
+        Vec::new()
+    }
+
     pub fn stream_status(&self, key: &StreamKey) -> StreamStatus {
         let bucket = {
             let streams = self.streams.lock().unwrap();
@@ -467,6 +609,21 @@ impl ResourceStore {
                 .get(&cluster_key)
                 .or_else(|| ns_key.as_ref().and_then(|k| snaps.get(k)));
             if let Some(m) = map {
+                if spec.is_helm_virtual {
+                    let mut latest: HashMap<(Option<String>, String), ResourceItem> = HashMap::new();
+                    for item in m.values().filter(|item| matches_ns(item, namespaces, spec.namespaced)) {
+                        let k = (item.namespace.clone(), item.name.clone());
+                        let rev = ResourceBucket::helm_revision(item);
+                        let replace = latest
+                            .get(&k)
+                            .map(|ex| rev >= ResourceBucket::helm_revision(ex))
+                            .unwrap_or(true);
+                        if replace {
+                            latest.insert(k, item.clone());
+                        }
+                    }
+                    return Some(latest.into_values().collect());
+                }
                 let items: Vec<ResourceItem> = m
                     .values()
                     .filter(|item| matches_ns(item, namespaces, spec.namespaced))
@@ -571,6 +728,29 @@ impl ResourceStore {
             .map(|(_, m)| m.clone())
     }
 
+    /// Deduplicated TTL-cached NodeMetrics fetch with explicit Result for manual refresh toasts.
+    pub async fn fetch_node_metrics_cached_result(
+        &self,
+        pool: &ClusterPool,
+        context: &str,
+        max_age: Duration,
+    ) -> Result<HashMap<String, NodeMetric>, String> {
+        if !max_age.is_zero() {
+            if let Ok(guard) = self.node_metrics.read() {
+                if let Some((ts, cached)) = guard.get(context) {
+                    if ts.elapsed() < max_age {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+        }
+        let fresh = fetch_node_metrics_result(pool, context).await?;
+        if let Ok(mut guard) = self.node_metrics.write() {
+            guard.insert(context.to_string(), (Instant::now(), fresh.clone()));
+        }
+        Ok(fresh)
+    }
+
     /// Deduplicated TTL-cached NodeMetrics fetch shared across all views.
     pub async fn fetch_node_metrics_cached(
         &self,
@@ -578,18 +758,32 @@ impl ResourceStore {
         context: &str,
         max_age: Duration,
     ) -> HashMap<String, NodeMetric> {
-        if let Ok(guard) = self.node_metrics.read() {
-            if let Some((ts, cached)) = guard.get(context) {
-                if ts.elapsed() < max_age {
-                    return cached.clone();
+        self.fetch_node_metrics_cached_result(pool, context, max_age)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Deduplicated TTL-cached PodMetrics fetch with explicit Result for manual refresh toasts.
+    pub async fn fetch_pod_metrics_cached_result(
+        &self,
+        pool: &ClusterPool,
+        context: &str,
+        max_age: Duration,
+    ) -> Result<HashMap<String, PodMetric>, String> {
+        if !max_age.is_zero() {
+            if let Ok(guard) = self.pod_metrics.read() {
+                if let Some((ts, cached)) = guard.get(context) {
+                    if ts.elapsed() < max_age {
+                        return Ok(cached.clone());
+                    }
                 }
             }
         }
-        let fresh = fetch_node_metrics(pool, context).await;
-        if let Ok(mut guard) = self.node_metrics.write() {
+        let fresh = fetch_pod_metrics_result(pool, context, None).await?;
+        if let Ok(mut guard) = self.pod_metrics.write() {
             guard.insert(context.to_string(), (Instant::now(), fresh.clone()));
         }
-        fresh
+        Ok(fresh)
     }
 
     /// Deduplicated TTL-cached PodMetrics fetch shared across all views.
@@ -599,18 +793,9 @@ impl ResourceStore {
         context: &str,
         max_age: Duration,
     ) -> HashMap<String, PodMetric> {
-        if let Ok(guard) = self.pod_metrics.read() {
-            if let Some((ts, cached)) = guard.get(context) {
-                if ts.elapsed() < max_age {
-                    return cached.clone();
-                }
-            }
-        }
-        let fresh = fetch_pod_metrics(pool, context, None).await;
-        if let Ok(mut guard) = self.pod_metrics.write() {
-            guard.insert(context.to_string(), (Instant::now(), fresh.clone()));
-        }
-        fresh
+        self.fetch_pod_metrics_cached_result(pool, context, max_age)
+            .await
+            .unwrap_or_default()
     }
 }
 

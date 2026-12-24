@@ -849,6 +849,37 @@ pub struct HelmReleaseInfo {
     pub notes: String,
     pub manifest: String,
     pub values: Value,
+    pub default_values: Value,
+}
+
+pub fn format_helm_status(raw: &str) -> String {
+    let mut chars = raw.chars();
+    match chars.next() {
+        None => "Unknown".to_string(),
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}
+
+/// Deep-merge two JSON objects (overlay wins on key conflicts), matching Aptakube's `L(chart.values, config)`.
+pub fn deep_merge_json(base: &Value, overlay: &Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(b), Value::Object(o)) => {
+            let mut merged = b.clone();
+            for (k, v) in o {
+                if k == "__proto__" {
+                    continue;
+                }
+                if let Some(existing) = merged.get(k) {
+                    merged.insert(k.clone(), deep_merge_json(existing, v));
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(merged)
+        }
+        (_, Value::Null) => base.clone(),
+        _ => overlay.clone(),
+    }
 }
 
 pub fn decode_helm_release_secret(raw: &Value) -> Option<HelmReleaseInfo> {
@@ -858,16 +889,21 @@ pub fn decode_helm_release_secret(raw: &Value) -> Option<HelmReleaseInfo> {
     }
     let b64_outer = raw.pointer("/data/release")?.as_str()?;
     let decoded_outer = BASE64.decode(b64_outer.trim()).ok()?;
-    // Helm v3 double-base64 encodes gzipped JSON
-    let decoded_inner = if decoded_outer.starts_with(&[0x1f, 0x8b]) {
+    // Helm v3 double-base64 encodes gzipped JSON (handle single-b64 or plain JSON too)
+    let decoded_inner = if decoded_outer.starts_with(&[0x1f, 0x8b]) || decoded_outer.starts_with(b"{") {
         decoded_outer
     } else {
         let inner_str = std::str::from_utf8(&decoded_outer).ok()?;
         BASE64.decode(inner_str.trim()).ok()?
     };
-    let mut decoder = GzDecoder::new(&decoded_inner[..]);
-    let mut json_str = String::new();
-    decoder.read_to_string(&mut json_str).ok()?;
+    let json_str = if decoded_inner.starts_with(&[0x1f, 0x8b]) {
+        let mut decoder = GzDecoder::new(&decoded_inner[..]);
+        let mut s = String::new();
+        decoder.read_to_string(&mut s).ok()?;
+        s
+    } else {
+        String::from_utf8(decoded_inner).ok()?
+    };
     let release: Value = serde_json::from_str(&json_str).ok()?;
 
     let name = release.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -907,6 +943,10 @@ pub fn decode_helm_release_secret(raw: &Value) -> Option<HelmReleaseInfo> {
         .get("config")
         .cloned()
         .unwrap_or(Value::Object(Default::default()));
+    let default_values = release
+        .pointer("/chart/values")
+        .cloned()
+        .unwrap_or(Value::Object(Default::default()));
 
     Some(HelmReleaseInfo {
         name,
@@ -919,6 +959,7 @@ pub fn decode_helm_release_secret(raw: &Value) -> Option<HelmReleaseInfo> {
         notes,
         manifest,
         values,
+        default_values,
     })
 }
 
@@ -2009,13 +2050,14 @@ impl ResourceItem {
         } else {
             format!("{}-{}", info.chart_name, info.chart_version)
         };
+        let status_display = format_helm_status(&info.status);
         let columns = vec![
             info.namespace.clone(),
             info.name.clone(),
             info.version.to_string(),
             chart,
             info.app_version.clone(),
-            info.status.clone(),
+            status_display.clone(),
             age,
         ];
         Self {
@@ -2025,7 +2067,7 @@ impl ResourceItem {
             name: info.name.clone(),
             api_version: "helm/v1".to_string(),
             kind: "Release".to_string(),
-            status_text: info.status.clone(),
+            status_text: status_display,
             severity,
             created_at,
             labels: parse_string_map(meta.and_then(|m| m.get("labels"))),

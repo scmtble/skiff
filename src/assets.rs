@@ -80,6 +80,10 @@ embedded_icons!(
     "eye",
     "eye-off",
     "square",
+    "device-desktop-analytics",
+    "reload",
+    "link",
+    "adjustments-horizontal",
 );
 
 pub fn embedded_fonts() -> Vec<Cow<'static, [u8]>> {

@@ -1,21 +1,23 @@
 use crate::k8s::actions::{
-    LogEvent, PodFileEntry, apply_yaml, fetch_single_resource, list_pod_files, read_pod_file,
-    stream_pod_logs, to_clean_yaml,
+    LogEvent, PodFileEntry, apply_yaml, download_pod_file, fetch_single_resource, list_pod_files,
+    read_pod_file, stream_pod_file_tail, stream_pod_logs, to_clean_yaml,
 };
 use crate::k8s::cache::{WatchSubscription, wait_any_change};
 use crate::k8s::contexts::ClusterPool;
 use crate::k8s::resources::{
-    ResourceItem, ResourceSpec, StatusSeverity, decode_helm_release_secret, find_spec_by_kind,
-    find_spec_by_path, format_age, format_bytes, format_bytes_parts, format_cpu, format_cpu_parts,
-    parse_cpu_millicores, parse_memory_bytes,
+    HelmReleaseInfo, ResourceItem, ResourceSpec, StatusSeverity, decode_helm_release_secret,
+    deep_merge_json, find_spec_by_kind, find_spec_by_path, format_age, format_bytes,
+    format_bytes_parts, format_cpu, format_cpu_parts, format_helm_status, parse_cpu_millicores,
+    parse_memory_bytes,
 };
 use crate::k8s::runtime;
-use crate::k8s::watcher::{PodMetric, fetch_pod_container_metrics};
+use crate::k8s::watcher::{PodMetric, fetch_pod_container_metrics, fetch_pod_container_metrics_result};
+use crate::preferences::MetricsRefreshInterval;
 use crate::theme::ThemePalette;
 use crate::ui::ansi::parse_ansi_line;
-use crate::ui::code_editor::CodeEditor;
+use crate::ui::code_editor::{CodeEditor, CodeEditorEvent};
 use crate::ui::components::{
-    btn_ghost, btn_outline, btn_primary, card_container, chip,
+    btn_copy_permalink, btn_ghost, btn_outline, btn_primary, btn_refresh_metrics, chip,
     empty_state, icon_svg, no_window_drag, status_dot, window_header_bar,
 };
 use crate::ui::log_viewer::{
@@ -28,9 +30,10 @@ use crate::views::types::DetailSubTab;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
-use gpui::{ClipboardItem, Context, Entity, Focusable, MouseButton, ScrollHandle, Subscription, UniformListScrollHandle, div, point, prelude::*, px, uniform_list};
+use gpui::{Animation, AnimationExt, ClipboardItem, Context, Entity, Focusable, MouseButton, ScrollHandle, Subscription, UniformListScrollHandle, deferred, div, ease_out_quint, point, prelude::*, pulsating_between, px, uniform_list};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 use tokio::task::AbortHandle;
 
 pub enum DetailAction {
@@ -81,6 +84,27 @@ pub enum DetailAction {
         namespace: String,
         name: String,
     },
+    ToggleCronJobSuspend {
+        context: String,
+        namespace: String,
+        name: String,
+        suspend: bool,
+    },
+    DrainNode {
+        context: String,
+        name: String,
+    },
+    HelmRollback {
+        context: String,
+        namespace: String,
+        name: String,
+        revision: Option<u64>,
+    },
+    HelmUninstall {
+        context: String,
+        namespace: String,
+        name: String,
+    },
     Reconcile {
         context: String,
         namespace: Option<String>,
@@ -98,6 +122,20 @@ pub enum DetailAction {
         message: Option<String>,
         is_error: bool,
     },
+    SaveLogViewerState {
+        format: String,
+        timestamp: String,
+        line_wrap: bool,
+        show_histogram: bool,
+        search_mode: String,
+        regex: bool,
+        case_sensitive: bool,
+        time_range: String,
+    },
+    SaveLabelsCollapsed {
+        kind: String,
+        collapsed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +146,14 @@ enum LogMenu {
     Display,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelmSubTab {
+    Overview,
+    Resources,
+    History,
+    Notes,
+}
+
 #[derive(Clone, Copy)]
 struct HScrollDrag {
     start_x: f32,
@@ -115,6 +161,20 @@ struct HScrollDrag {
     max_x: f32,
     track_w: f32,
     is_revisions: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YamlOverlay {
+    Changes,
+    OutOfSync,
+}
+
+#[derive(Clone)]
+struct HelmManifestEntry {
+    name: String,
+    namespace: Option<String>,
+    kind: String,
+    spec: ResourceSpec,
 }
 
 pub struct ResourceDetailView {
@@ -135,17 +195,36 @@ pub struct ResourceDetailView {
     node_mem_usage_bytes: Option<u64>,
     container_metrics: HashMap<String, (f64, u64)>,
     active_container_tab: Option<String>,
+    containers_menu_open: bool,
     show_revisions_tab: bool,
+    helm_subtab: HelmSubTab,
+    helm_include_defaults: bool,
+    helm_decoded: Option<HelmReleaseInfo>,
+    helm_manifest_resources: Vec<HelmManifestEntry>,
+    helm_values_yaml: String,
+    helm_values_lines: Vec<String>,
+    helm_resources_scroll: UniformListScrollHandle,
+    helm_values_scroll: UniformListScrollHandle,
     labels_collapsed: bool,
+    last_emitted_labels_collapsed: bool,
+    last_emitted_log_state: (LogFormat, LogTimestampMode, bool, bool, LogSearchMode, bool, bool, LogTimeRange),
     show_all_labels: bool,
     show_all_annotations: bool,
     revealed_secrets: HashSet<String>,
 
-    // YAML tab state
+    // YAML tab state (1:1 Aptakube YamlView)
     yaml_editor: Entity<CodeEditor>,
     yaml_editing: bool,
+    yaml_base: String,
+    yaml_server_latest: Option<String>,
+    yaml_overlay: Option<YamlOverlay>,
+    yaml_edit_seq: u64,
+    yaml_diff_lines: Vec<(char, String)>,
+    yaml_change_count: usize,
+    yaml_parse_err: Option<String>,
     yaml_error: Option<String>,
     show_managed_fields: bool,
+    tab_transition_seq: u64,
 
     // Logs tab state (1:1 Aptakube LogViewer)
     log_entries: Vec<LogEntry>,
@@ -172,13 +251,27 @@ pub struct ResourceDetailView {
     log_hscroll: ScrollHandle,
     log_hscroll_drag: Option<(f32, f32, f32, f32)>,
     log_wrap_scroll: ScrollHandle,
+    log_selected_rows: HashSet<usize>,
+    log_sel_anchor: Option<usize>,
+    log_dragging_sel: bool,
+    log_visible_lines_cache: Vec<String>,
     _log_task: Option<gpui::Task<()>>,
 
-    // Files tab state
+    // Files tab state (Aptakube File Browser: pod/container switcher, breadcrumbs, highlighted preview, download, live tail)
     files_path: String,
+    files_selected_pod: Option<String>,
+    files_selected_container: Option<String>,
     files_entries: Vec<PodFileEntry>,
     files_preview_name: Option<String>,
+    files_preview_path: Option<String>,
     files_preview_content: Option<String>,
+    files_preview_lines: Vec<String>,
+    files_preview_is_binary: bool,
+    files_preview_scroll: UniformListScrollHandle,
+    files_tailing: bool,
+    files_tail_abort: Option<AbortHandle>,
+    _files_tail_task: Option<gpui::Task<()>>,
+    files_pod_menu_open: bool,
     files_error: Option<String>,
 
     // Whole-page 2D scroll handles & horizontal scrollbar drag state (matching Aptakube's overflow-auto page)
@@ -188,16 +281,23 @@ pub struct ResourceDetailView {
 
     watch_abort: Option<AbortHandle>,
     _watch_task: Option<gpui::Task<()>>,
+    _manual_metrics_task: Option<gpui::Task<()>>,
+    metrics_interval: MetricsRefreshInterval,
+    pending_toast_emit: Option<(String, Option<String>, bool)>,
     subtab_initialized: bool,
 
     focus_handle: gpui::FocusHandle,
     _sub: Subscription,
+    _yaml_sub: Subscription,
     pub theme: ThemePalette,
 }
 
 impl Drop for ResourceDetailView {
     fn drop(&mut self) {
         for h in self.log_aborts.drain(..) {
+            h.abort();
+        }
+        if let Some(h) = self.files_tail_abort.take() {
             h.abort();
         }
         if let Some(h) = self.watch_abort.take() {
@@ -207,6 +307,7 @@ impl Drop for ResourceDetailView {
 }
 
 impl ResourceDetailView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: ClusterPool,
         context: String,
@@ -214,13 +315,57 @@ impl ResourceDetailView {
         name: String,
         spec: ResourceSpec,
         initial_subtab: DetailSubTab,
+        saved_log_prefs: &crate::preferences::LogViewerPrefs,
+        saved_labels_collapsed: bool,
+        metrics_interval: MetricsRefreshInterval,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
         let yaml_editor = cx.new(|cx| {
             let mut ed = CodeEditor::new("", theme, cx);
             ed.read_only = true;
+            ed.borderless = true;
             ed
+        });
+        let yaml_sub = cx.subscribe(&yaml_editor, |this, _, ev: &CodeEditorEvent, cx| {
+            match ev {
+                CodeEditorEvent::Changed => {
+                    this.yaml_error = None;
+                    this.recompute_yaml_edit_state(cx);
+                    cx.notify();
+                }
+                CodeEditorEvent::RequestEdit => {
+                    if !this.spec.is_helm_virtual && !this.yaml_editing {
+                        this.enter_yaml_edit(cx);
+                    }
+                }
+                CodeEditorEvent::Escape => {
+                    if this.yaml_overlay.is_some() {
+                        this.yaml_overlay = None;
+                        cx.notify();
+                    } else if this.yaml_editing {
+                        this.cancel_yaml_edit(cx);
+                    }
+                }
+                CodeEditorEvent::Save => {
+                    if this.yaml_editing && !this.spec.is_helm_virtual {
+                        this.apply_yaml_changes(cx);
+                    }
+                }
+                CodeEditorEvent::PreviewChanges => {
+                    if this.yaml_editing {
+                        let cur = this.yaml_editor.read(cx).value();
+                        if cur != this.yaml_base {
+                            this.yaml_overlay = if this.yaml_overlay == Some(YamlOverlay::Changes) {
+                                None
+                            } else {
+                                Some(YamlOverlay::Changes)
+                            };
+                            cx.notify();
+                        }
+                    }
+                }
+            }
         });
         let log_filter_input = cx.new(|cx| TextInput::new("Find logs…", theme, cx));
         let sub = cx.subscribe(&log_filter_input, |this, _, ev: &TextInputEvent, cx| {
@@ -243,6 +388,32 @@ impl ResourceDetailView {
             }
         });
 
+        let init_log_format = match saved_log_prefs.format.as_str() {
+            "raw" => LogFormat::Raw,
+            _ => LogFormat::Structured,
+        };
+        let init_log_ts = match saved_log_prefs.timestamp.as_str() {
+            "local" => LogTimestampMode::Local,
+            "off" | "hide" => LogTimestampMode::Off,
+            _ => LogTimestampMode::Utc,
+        };
+        let init_log_search_mode = match saved_log_prefs.search_mode.as_str() {
+            "filter" => LogSearchMode::Filter,
+            "inverse" | "exclude" => LogSearchMode::Inverse,
+            _ => LogSearchMode::Find,
+        };
+        let init_log_time_range = parse_saved_log_time_range(&saved_log_prefs.time_range);
+        let init_log_tuple = (
+            init_log_format,
+            init_log_ts,
+            saved_log_prefs.line_wrap,
+            saved_log_prefs.show_histogram,
+            init_log_search_mode,
+            saved_log_prefs.regex,
+            saved_log_prefs.case_sensitive,
+            init_log_time_range,
+        );
+
         let mut view = Self {
             context,
             namespace,
@@ -261,27 +432,46 @@ impl ResourceDetailView {
             node_mem_usage_bytes: None,
             container_metrics: HashMap::new(),
             active_container_tab: None,
+            containers_menu_open: false,
             show_revisions_tab: false,
-            labels_collapsed: false,
+            helm_subtab: HelmSubTab::Overview,
+            helm_include_defaults: false,
+            helm_decoded: None,
+            helm_manifest_resources: Vec::new(),
+            helm_values_yaml: String::new(),
+            helm_values_lines: Vec::new(),
+            helm_resources_scroll: UniformListScrollHandle::new(),
+            helm_values_scroll: UniformListScrollHandle::new(),
+            labels_collapsed: saved_labels_collapsed,
+            last_emitted_labels_collapsed: saved_labels_collapsed,
+            last_emitted_log_state: init_log_tuple,
             show_all_labels: false,
             show_all_annotations: false,
             revealed_secrets: HashSet::new(),
             yaml_editor,
             yaml_editing: false,
+            yaml_base: String::new(),
+            yaml_server_latest: None,
+            yaml_overlay: None,
+            yaml_edit_seq: 0,
+            yaml_diff_lines: Vec::new(),
+            yaml_change_count: 0,
+            yaml_parse_err: None,
             yaml_error: None,
             show_managed_fields: false,
+            tab_transition_seq: 0,
             log_entries: Vec::new(),
             log_paused: false,
-            log_format: LogFormat::Structured,
-            log_timestamp_mode: LogTimestampMode::Utc,
-            log_line_wrap: false,
-            log_show_histogram: true,
-            log_search_mode: LogSearchMode::Find,
-            log_regex: false,
-            log_case_sensitive: false,
+            log_format: init_log_format,
+            log_timestamp_mode: init_log_ts,
+            log_line_wrap: saved_log_prefs.line_wrap,
+            log_show_histogram: saved_log_prefs.show_histogram,
+            log_search_mode: init_log_search_mode,
+            log_regex: saved_log_prefs.regex,
+            log_case_sensitive: saved_log_prefs.case_sensitive,
             log_find_idx: 0,
             log_enabled_levels: LogLevel::ALL.iter().copied().collect(),
-            log_time_range: LogTimeRange::Tail,
+            log_time_range: init_log_time_range,
             log_selected_pods: HashSet::new(),
             log_selected_containers: HashSet::new(),
             log_open_menu: None,
@@ -294,20 +484,38 @@ impl ResourceDetailView {
             log_hscroll: ScrollHandle::new(),
             log_hscroll_drag: None,
             log_wrap_scroll: ScrollHandle::new(),
+            log_selected_rows: HashSet::new(),
+            log_sel_anchor: None,
+            log_dragging_sel: false,
+            log_visible_lines_cache: Vec::new(),
             _log_task: None,
             files_path: "/".to_string(),
+            files_selected_pod: None,
+            files_selected_container: None,
             files_entries: Vec::new(),
             files_preview_name: None,
+            files_preview_path: None,
             files_preview_content: None,
+            files_preview_lines: Vec::new(),
+            files_preview_is_binary: false,
+            files_preview_scroll: UniformListScrollHandle::new(),
+            files_tailing: false,
+            files_tail_abort: None,
+            _files_tail_task: None,
+            files_pod_menu_open: false,
             files_error: None,
             overview_scroll: ScrollHandle::new(),
             revisions_scroll: ScrollHandle::new(),
             hscroll_drag: None,
             watch_abort: None,
             _watch_task: None,
+            _manual_metrics_task: None,
+            metrics_interval,
+            pending_toast_emit: None,
             subtab_initialized: false,
             focus_handle: cx.focus_handle(),
             _sub: sub,
+            _yaml_sub: yaml_sub,
             theme,
         };
         view.start_watch(false, cx);
@@ -334,6 +542,149 @@ impl ResourceDetailView {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.start_watch(true, cx);
+    }
+
+    /// Exact Aptakube detail views that expose the Refresh Metrics (`x_`) button in the header.
+    pub fn supports_metrics(kind: &str) -> bool {
+        matches!(
+            kind,
+            "Node"
+                | "Pod"
+                | "Deployment"
+                | "StatefulSet"
+                | "DaemonSet"
+                | "ReplicaSet"
+                | "Rollout"
+                | "Service"
+                | "PodDisruptionBudget"
+        )
+    }
+
+    pub fn set_metrics_interval(&mut self, interval: MetricsRefreshInterval, cx: &mut Context<Self>) {
+        if self.metrics_interval != interval {
+            self.metrics_interval = interval;
+            if Self::supports_metrics(&self.spec.kind) {
+                self.start_watch(false, cx);
+            }
+        }
+    }
+
+    /// 1:1 Aptakube `b_` manual metrics refresh for Detail views: bypasses cache and shows toast.
+    pub fn refresh_metrics_manual(&mut self, cx: &mut Context<Self>) {
+        if !Self::supports_metrics(&self.spec.kind) {
+            return;
+        }
+        let pool = self.pool.clone();
+        let store = pool.store().clone();
+        let kind = self.spec.kind.clone();
+        let ctx = self.context.clone();
+        let ns = self.namespace.clone();
+        let name = self.name.clone();
+        let running_names: Vec<String> = if matches!(
+            kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Rollout"
+        ) {
+            self.related_pods
+                .iter()
+                .filter(|p| p.raw.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running"))
+                .take(6)
+                .map(|p| p.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        type ManualMetricsRes = Result<
+            (Option<f64>, Option<u64>, HashMap<String, PodMetric>, HashMap<String, (f64, u64)>),
+            String,
+        >;
+        let (tx, rx) = async_channel::bounded::<ManualMetricsRes>(1);
+
+        runtime::spawn(async move {
+            let res: ManualMetricsRes = if kind == "Node" {
+                let (nm_res, pm_res) = tokio::join!(
+                    store.fetch_node_metrics_cached_result(&pool, &ctx, Duration::ZERO),
+                    store.fetch_pod_metrics_cached_result(&pool, &ctx, Duration::ZERO),
+                );
+                match (nm_res, pm_res) {
+                    (Ok(nm), Ok(pm)) => {
+                        let m = nm.get(&name);
+                        Ok((m.map(|x| x.cpu_m), m.map(|x| x.mem_bytes), pm, HashMap::new()))
+                    }
+                    (Ok(nm), Err(_)) => {
+                        let m = nm.get(&name);
+                        Ok((m.map(|x| x.cpu_m), m.map(|x| x.mem_bytes), HashMap::new(), HashMap::new()))
+                    }
+                    (Err(e), _) => Err(e),
+                }
+            } else if kind == "Pod" {
+                if let Some(ns_str) = ns.as_deref() {
+                    match fetch_pod_container_metrics_result(&pool, &ctx, ns_str, &name).await {
+                        Ok(cm) => Ok((None, None, HashMap::new(), cm)),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err("Missing pod namespace".to_string())
+                }
+            } else {
+                match store.fetch_pod_metrics_cached_result(&pool, &ctx, Duration::ZERO).await {
+                    Ok(pm) => {
+                        let mut cm_total: HashMap<String, (f64, u64)> = HashMap::new();
+                        if let Some(ns_str) = ns.as_deref() {
+                            for pname in running_names {
+                                let cm = fetch_pod_container_metrics(&pool, &ctx, ns_str, &pname).await;
+                                for (cname, (cpu, mem)) in cm {
+                                    let e = cm_total.entry(cname).or_insert((0.0, 0));
+                                    e.0 += cpu;
+                                    e.1 = e.1.saturating_add(mem);
+                                }
+                            }
+                        }
+                        Ok((None, None, pm, cm_total))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            let _ = tx.send(res).await;
+        });
+
+        self._manual_metrics_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok((nc, nm, pm, cm)) => {
+                        if nc.is_some() || nm.is_some() {
+                            this.node_cpu_usage_m = nc;
+                            this.node_mem_usage_bytes = nm;
+                        }
+                        if !pm.is_empty() {
+                            for pod in &mut this.related_pods {
+                                let key = format!("{}/{}", pod.namespace.as_deref().unwrap_or(""), pod.name);
+                                if let Some(m) = pm.get(&key) {
+                                    pod.apply_metrics(Some(m.cpu_m), Some(m.mem_bytes));
+                                }
+                            }
+                        }
+                        if !cm.is_empty() {
+                            this.container_metrics = cm;
+                        }
+                        this.pending_toast_emit = Some((
+                            "Refresh Metrics".to_string(),
+                            Some("Metrics were refreshed successfully.".to_string()),
+                            false,
+                        ));
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.pending_toast_emit = Some((
+                            "Refresh Metrics Failed".to_string(),
+                            Some("Is metrics-server or prometheus-adapter running?".to_string()),
+                            true,
+                        ));
+                        cx.notify();
+                    }
+                });
+            }
+        }));
     }
 
     fn needs_related_pods(kind: &str) -> bool {
@@ -535,7 +886,9 @@ impl ResourceDetailView {
                     }
                 }
             }
-            if let Some(ref rs) = rev_spec {
+            if self.spec.is_helm_virtual {
+                self.revisions = store.query_revisions(&self.context, &self.spec, self.namespace.as_deref(), &self.name);
+            } else if let Some(ref rs) = rev_spec {
                 if let Some(revs) = store.query(&self.context, &ns_vec, rs) {
                     self.revisions = Self::filter_revisions(&self.spec.kind, &cached_item.uid, revs);
                 }
@@ -548,8 +901,13 @@ impl ResourceDetailView {
             self.raw = Some(raw);
             self.item = Some(cached_item);
             self.loading = false;
+            if self.spec.is_helm_virtual {
+                self.rebuild_helm_cache();
+            }
             if !self.yaml_editing {
                 self.sync_yaml_editor(cx);
+            } else {
+                self.check_yaml_out_of_sync();
             }
             if !self.subtab_initialized {
                 self.subtab_initialized = true;
@@ -569,6 +927,7 @@ impl ResourceDetailView {
         let ns = self.namespace.clone();
         let name = self.name.clone();
         let spec = self.spec.clone();
+        let metrics_poll_dur = self.metrics_interval.duration();
 
         type DetailPayload = Result<
             (
@@ -630,7 +989,7 @@ impl ResourceDetailView {
                 std::time::Duration::from_secs(10)
             };
 
-            if subs[main_idx].get_by_name(ns.as_deref(), &name).is_none() {
+            if !spec.is_helm_virtual && subs[main_idx].get_by_name(ns.as_deref(), &name).is_none() {
                 if let Ok(raw) = fetch_single_resource(&pool, &ctx, &spec, ns.as_deref(), &name).await {
                     fallback_item = Some(ResourceItem::from_json(&ctx, &spec, raw));
                 }
@@ -720,12 +1079,16 @@ impl ResourceDetailView {
                         Self::filter_related_pods(&spec, &name, ns.as_deref(), &raw, all_pods, Some(p_map))
                     })
                     .unwrap_or_default();
-                let revisions = rev_idx
-                    .map(|idx| {
-                        let all_revs = subs[idx].items(&ns_vec, true);
-                        Self::filter_revisions(&spec.kind, &item.uid, all_revs)
-                    })
-                    .unwrap_or_default();
+                let revisions = if spec.is_helm_virtual {
+                    subs[main_idx].all_revisions_for_name(ns.as_deref(), &name)
+                } else {
+                    rev_idx
+                        .map(|idx| {
+                            let all_revs = subs[idx].items(&ns_vec, true);
+                            Self::filter_revisions(&spec.kind, &item.uid, all_revs)
+                        })
+                        .unwrap_or_default()
+                };
                 let events = ev_idx
                     .map(|idx| {
                         let all_evs = subs[idx].items(&ns_vec, true);
@@ -739,7 +1102,7 @@ impl ResourceDetailView {
                 ))
             };
 
-            // Initial emit + immediate metrics fetch
+            // Initial emit + immediate metrics fetch (respecting Disabled setting)
             let mut latest_related = Vec::new();
             if let Some((payload, rel)) =
                 build_and_send(&subs, &fallback_item, node_cpu_m, node_mem_b, &pod_metrics_map, &container_metrics)
@@ -749,22 +1112,24 @@ impl ResourceDetailView {
                     return;
                 }
             }
-            let (nc, nm, pm, cm) =
-                refresh_metrics(&pool, &store, &spec, &ctx, ns.as_deref(), &name, &latest_related, metric_age).await;
-            node_cpu_m = nc;
-            node_mem_b = nm;
-            pod_metrics_map = pm;
-            container_metrics = cm;
-            if let Some((payload, rel)) =
-                build_and_send(&subs, &fallback_item, node_cpu_m, node_mem_b, &pod_metrics_map, &container_metrics)
-            {
-                latest_related = rel;
-                if tx.send(payload).await.is_err() {
-                    return;
+            if metrics_poll_dur.is_some() || force_resync {
+                let (nc, nm, pm, cm) =
+                    refresh_metrics(&pool, &store, &spec, &ctx, ns.as_deref(), &name, &latest_related, metric_age).await;
+                node_cpu_m = nc;
+                node_mem_b = nm;
+                pod_metrics_map = pm;
+                container_metrics = cm;
+                if let Some((payload, rel)) =
+                    build_and_send(&subs, &fallback_item, node_cpu_m, node_mem_b, &pod_metrics_map, &container_metrics)
+                {
+                    latest_related = rel;
+                    if tx.send(payload).await.is_err() {
+                        return;
+                    }
                 }
             }
 
-            let mut metrics_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut metrics_tick = tokio::time::interval(metrics_poll_dur.unwrap_or(Duration::from_secs(3600)));
             metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             metrics_tick.tick().await;
 
@@ -776,7 +1141,10 @@ impl ResourceDetailView {
                             fallback_item = None;
                         }
                     }
-                    _ = metrics_tick.tick() => {
+                    _ = metrics_tick.tick(), if metrics_poll_dur.is_some() => {
+                        let poll_age = metrics_poll_dur
+                            .unwrap_or(Duration::from_secs(15))
+                            .min(Duration::from_secs(10));
                         let (nc, nm, pm, cm) = refresh_metrics(
                             &pool,
                             &store,
@@ -785,7 +1153,7 @@ impl ResourceDetailView {
                             ns.as_deref(),
                             &name,
                             &latest_related,
-                            std::time::Duration::from_secs(10),
+                            poll_age,
                         )
                         .await;
                         node_cpu_m = nc;
@@ -802,7 +1170,7 @@ impl ResourceDetailView {
                     if tx.send(payload).await.is_err() {
                         break;
                     }
-                    if newly_found_pods && container_metrics.is_empty() {
+                    if newly_found_pods && container_metrics.is_empty() && metrics_poll_dur.is_some() {
                         let (nc, nm, pm, cm) = refresh_metrics(
                             &pool,
                             &store,
@@ -840,6 +1208,9 @@ impl ResourceDetailView {
                             this.error = None;
                             this.raw = Some(raw);
                             this.item = Some(item);
+                            if this.spec.is_helm_virtual {
+                                this.rebuild_helm_cache();
+                            }
                             this.events = events;
                             this.related_pods = related;
                             this.revisions = revisions;
@@ -852,6 +1223,8 @@ impl ResourceDetailView {
                             }
                             if !this.yaml_editing {
                                 this.sync_yaml_editor(cx);
+                            } else {
+                                this.check_yaml_out_of_sync();
                             }
 
                             if !this.subtab_initialized {
@@ -881,11 +1254,205 @@ impl ResourceDetailView {
     fn sync_yaml_editor(&mut self, cx: &mut Context<Self>) {
         if let Some(ref raw) = self.raw {
             if let Ok(text) = to_clean_yaml(raw, self.show_managed_fields) {
+                self.yaml_base = text.clone();
+                self.yaml_server_latest = None;
                 self.yaml_editor.update(cx, |ed, cx| {
                     ed.set_value(text, cx);
                 });
             }
         }
+    }
+
+    fn check_yaml_out_of_sync(&mut self) {
+        if let Some(ref raw) = self.raw {
+            if let Ok(latest) = to_clean_yaml(raw, self.show_managed_fields) {
+                if latest != self.yaml_base {
+                    self.yaml_server_latest = Some(latest);
+                }
+            }
+        }
+    }
+
+    fn enter_yaml_edit(&mut self, cx: &mut Context<Self>) {
+        let base = self.yaml_editor.read(cx).value();
+        self.yaml_base = base;
+        self.yaml_server_latest = None;
+        self.yaml_overlay = None;
+        self.yaml_error = None;
+        self.yaml_diff_lines.clear();
+        self.yaml_change_count = 0;
+        self.yaml_parse_err = None;
+        self.yaml_editing = true;
+        self.yaml_edit_seq = self.yaml_edit_seq.wrapping_add(1);
+        self.yaml_editor.update(cx, |e, cx| {
+            e.read_only = false;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn cancel_yaml_edit(&mut self, cx: &mut Context<Self>) {
+        self.yaml_editing = false;
+        self.yaml_overlay = None;
+        self.yaml_server_latest = None;
+        self.yaml_diff_lines.clear();
+        self.yaml_change_count = 0;
+        self.yaml_parse_err = None;
+        self.yaml_error = None;
+        self.yaml_editor.update(cx, |e, cx| {
+            e.read_only = true;
+            cx.notify();
+        });
+        self.sync_yaml_editor(cx);
+        cx.notify();
+    }
+
+    fn recompute_yaml_edit_state(&mut self, cx: &gpui::App) {
+        if !self.yaml_editing {
+            self.yaml_diff_lines.clear();
+            self.yaml_change_count = 0;
+            self.yaml_parse_err = None;
+            return;
+        }
+        let current = self.yaml_editor.read(cx).value();
+        self.yaml_parse_err = serde_yaml::from_str::<Value>(&current)
+            .err()
+            .map(|e| format!("Invalid YAML: {e}"));
+        let (lines, count) = compute_yaml_line_diff(&self.yaml_base, &current);
+        self.yaml_diff_lines = lines;
+        self.yaml_change_count = count;
+    }
+
+    /// Memoizes Helm Release secret decoding + multi-doc YAML manifest parsing (mirroring Aptakube's `createMemo`)
+    /// so scrolling Resources or Values never re-decompresses gzip or re-parses YAML.
+    fn rebuild_helm_cache(&mut self) {
+        use serde::Deserialize;
+        let Some(ref raw) = self.raw else {
+            self.helm_decoded = None;
+            self.helm_manifest_resources.clear();
+            self.helm_values_yaml.clear();
+            self.helm_values_lines.clear();
+            return;
+        };
+        let Some(info) = decode_helm_release_secret(raw) else {
+            self.helm_decoded = None;
+            self.helm_manifest_resources.clear();
+            self.helm_values_yaml.clear();
+            self.helm_values_lines.clear();
+            return;
+        };
+
+        let mut entries = Vec::new();
+        for doc in serde_yaml::Deserializer::from_str(&info.manifest) {
+            if let Ok(val) = Value::deserialize(doc) {
+                if let (Some(api_ver), Some(kind), Some(name)) = (
+                    val.get("apiVersion").and_then(|v| v.as_str()),
+                    val.get("kind").and_then(|v| v.as_str()),
+                    val.pointer("/metadata/name").and_then(|v| v.as_str()),
+                ) {
+                    let spec_opt = find_spec_by_kind(api_ver, kind, &[]);
+                    let is_ns = spec_opt.as_ref().map(|s| s.namespaced).unwrap_or(true);
+                    let ns = val
+                        .pointer("/metadata/namespace")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| {
+                            if is_ns && !info.namespace.is_empty() {
+                                Some(info.namespace.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    let spec = spec_opt.unwrap_or_else(|| {
+                        let (group, version) = match api_ver.split_once('/') {
+                            Some((g, v)) => (g.to_string(), v.to_string()),
+                            None => (String::new(), api_ver.to_string()),
+                        };
+                        let plural = format!("{}s", kind.to_lowercase());
+                        ResourceSpec {
+                            path: format!("{api_ver}/{kind}"),
+                            group,
+                            version,
+                            kind: kind.to_string(),
+                            plural,
+                            title: kind.to_string(),
+                            namespaced: ns.is_some(),
+                            is_helm_virtual: false,
+                            shortcut: None,
+                        }
+                    });
+                    entries.push(HelmManifestEntry {
+                        name: name.to_string(),
+                        namespace: ns,
+                        kind: kind.to_string(),
+                        spec,
+                    });
+                }
+            }
+        }
+        self.helm_manifest_resources = entries;
+        self.helm_decoded = Some(info);
+        self.rebuild_helm_values_cache();
+    }
+
+    fn rebuild_helm_values_cache(&mut self) {
+        let Some(ref info) = self.helm_decoded else {
+            self.helm_values_yaml.clear();
+            self.helm_values_lines.clear();
+            return;
+        };
+        let values_val = if self.helm_include_defaults {
+            deep_merge_json(&info.default_values, &info.values)
+        } else {
+            info.values.clone()
+        };
+        let yaml = serde_yaml::to_string(&values_val).unwrap_or_else(|_| "{}".to_string());
+        self.helm_values_lines = yaml.lines().map(String::from).collect();
+        self.helm_values_yaml = yaml;
+    }
+
+    fn apply_yaml_changes(&mut self, cx: &mut Context<Self>) {
+        let yaml = self.yaml_editor.read(cx).value();
+        if yaml == self.yaml_base {
+            return;
+        }
+        if let Err(e) = serde_yaml::from_str::<Value>(&yaml) {
+            self.yaml_error = Some(format!("Invalid YAML: {e}"));
+            cx.notify();
+            return;
+        }
+        self.yaml_error = None;
+        let pool = self.pool.clone();
+        let ctx = self.context.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::spawn(async move {
+            let _ = tx.send(apply_yaml(&pool, &ctx, &yaml).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(_) => {
+                            this.yaml_editing = false;
+                            this.yaml_overlay = None;
+                            this.yaml_server_latest = None;
+                            this.yaml_error = None;
+                            this.yaml_editor.update(cx, |e, cx| {
+                                e.read_only = true;
+                                cx.notify();
+                            });
+                            this.refresh(cx);
+                        }
+                        Err(e) => {
+                            this.yaml_error = Some(format!("Apply failed: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn active_pod_and_containers(&self) -> (Option<String>, Vec<String>) {
@@ -1079,6 +1646,48 @@ impl ResourceDetailView {
         }));
     }
 
+    fn stop_file_tail(&mut self) {
+        if let Some(h) = self.files_tail_abort.take() {
+            h.abort();
+        }
+        self._files_tail_task = None;
+        self.files_tailing = false;
+    }
+
+    fn resolve_files_target(&self) -> Option<(String, Option<String>)> {
+        let targets = self.available_log_targets();
+        if let Some(ref p) = self.files_selected_pod {
+            if let Some((_, ctrs)) = targets.iter().find(|(pn, _)| pn == p) {
+                let ctr = self
+                    .files_selected_container
+                    .clone()
+                    .filter(|c| ctrs.iter().any(|(n, _)| n == c))
+                    .or_else(|| {
+                        ctrs.iter()
+                            .find(|(_, is_init)| !*is_init)
+                            .or_else(|| ctrs.first())
+                            .map(|(n, _)| n.clone())
+                    });
+                return Some((p.clone(), ctr));
+            }
+        }
+        if let Some((p, ctrs)) = targets.first() {
+            let ctr = self
+                .files_selected_container
+                .clone()
+                .filter(|c| ctrs.iter().any(|(n, _)| n == c))
+                .or_else(|| {
+                    ctrs.iter()
+                        .find(|(_, is_init)| !*is_init)
+                        .or_else(|| ctrs.first())
+                        .map(|(n, _)| n.clone())
+                });
+            return Some((p.clone(), ctr));
+        }
+        let (pod_opt, ctrs) = self.active_pod_and_containers();
+        pod_opt.map(|p| (p, ctrs.first().cloned()))
+    }
+
     fn load_files(&mut self, path: String, cx: &mut Context<Self>) {
         if !matches!(
             self.spec.kind.as_str(),
@@ -1089,18 +1698,24 @@ impl ResourceDetailView {
         let Some(ns) = self.namespace.clone() else {
             return;
         };
-        let (pod_opt, ctrs) = self.active_pod_and_containers();
-        let Some(pod) = pod_opt else {
+        self.stop_file_tail();
+        let Some((pod, ctr)) = self.resolve_files_target() else {
             self.files_entries.clear();
             self.files_error = Some("No running pod found to browse files.".to_string());
             cx.notify();
             return;
         };
-        let ctr = self.log_selected_container.clone().or_else(|| ctrs.first().cloned());
+        self.files_selected_pod = Some(pod.clone());
+        if self.files_selected_container.is_none() {
+            self.files_selected_container = ctr.clone();
+        }
         self.files_path = path.clone();
         self.files_error = None;
         self.files_preview_name = None;
+        self.files_preview_path = None;
         self.files_preview_content = None;
+        self.files_preview_lines.clear();
+        self.files_preview_is_binary = false;
         let ctx = self.context.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::spawn(async move {
@@ -1125,11 +1740,14 @@ impl ResourceDetailView {
         let Some(ns) = self.namespace.clone() else {
             return;
         };
-        let (pod_opt, ctrs) = self.active_pod_and_containers();
-        let Some(pod) = pod_opt else {
+        self.stop_file_tail();
+        let Some((pod, ctr)) = self.resolve_files_target() else {
             return;
         };
-        let ctr = self.log_selected_container.clone().or_else(|| ctrs.first().cloned());
+        self.files_preview_name = Some(file_name.clone());
+        self.files_preview_path = Some(full_path.clone());
+        self.files_preview_is_binary = false;
+        self.files_error = None;
         let ctx = self.context.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::spawn(async move {
@@ -1142,7 +1760,15 @@ impl ResourceDetailView {
                     match res {
                         Ok(content) => {
                             this.files_preview_name = Some(file_name);
+                            this.files_preview_lines = content.lines().map(String::from).collect();
                             this.files_preview_content = Some(content);
+                            this.files_preview_is_binary = false;
+                        }
+                        Err(e) if e.to_string().contains("__BINARY_FILE__") => {
+                            this.files_preview_name = Some(file_name);
+                            this.files_preview_content = Some(String::new());
+                            this.files_preview_lines.clear();
+                            this.files_preview_is_binary = true;
                         }
                         Err(e) => this.files_error = Some(e.to_string()),
                     }
@@ -1153,13 +1779,146 @@ impl ResourceDetailView {
         .detach();
     }
 
+    fn start_file_tail(&mut self, cx: &mut Context<Self>) {
+        let Some(ns) = self.namespace.clone() else {
+            return;
+        };
+        let Some(path) = self.files_preview_path.clone() else {
+            return;
+        };
+        let Some((pod, ctr)) = self.resolve_files_target() else {
+            return;
+        };
+        self.stop_file_tail();
+        self.files_tailing = true;
+        self.files_preview_is_binary = false;
+        self.files_preview_lines.clear();
+        self.files_preview_content = Some(String::new());
+        let (tx, rx) = async_channel::bounded::<Result<String, String>>(256);
+        self.files_tail_abort = Some(stream_pod_file_tail(
+            self.context.clone(),
+            ns,
+            pod,
+            ctr,
+            path,
+            tx,
+        ));
+        self._files_tail_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(msg) = rx.recv().await {
+                let mut batch = vec![msg];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 128 {
+                        break;
+                    }
+                }
+                let ok = this.update(cx, |this, cx| {
+                    for item in batch {
+                        match item {
+                            Ok(line) => {
+                                if this.files_preview_lines.len() >= 5000 {
+                                    this.files_preview_lines.drain(0..1000);
+                                }
+                                this.files_preview_lines.push(line);
+                            }
+                            Err(e) => {
+                                this.files_error = Some(e);
+                                this.files_tailing = false;
+                            }
+                        }
+                    }
+                    let last = this.files_preview_lines.len().saturating_sub(1);
+                    this.files_preview_scroll
+                        .scroll_to_item(last, gpui::ScrollStrategy::Bottom);
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
     pub fn render_view(
         &mut self,
         log_prefs: &crate::preferences::LogViewerPrefs,
         theme: &ThemePalette,
+        window: &mut gpui::Window,
         on_action: impl Fn(DetailAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // Persist Log Viewer toolbar toggles & Labels collapse state whenever changed
+        let cur_log_state = (
+            self.log_format,
+            self.log_timestamp_mode,
+            self.log_line_wrap,
+            self.log_show_histogram,
+            self.log_search_mode,
+            self.log_regex,
+            self.log_case_sensitive,
+            self.log_time_range,
+        );
+        if cur_log_state != self.last_emitted_log_state {
+            self.last_emitted_log_state = cur_log_state;
+            let oa = on_action.clone();
+            let format = match self.log_format {
+                LogFormat::Raw => "raw",
+                LogFormat::Structured => "structured",
+            }
+            .to_string();
+            let timestamp = match self.log_timestamp_mode {
+                LogTimestampMode::Local => "local",
+                LogTimestampMode::Off => "off",
+                LogTimestampMode::Utc => "utc",
+            }
+            .to_string();
+            let search_mode = match self.log_search_mode {
+                LogSearchMode::Filter => "filter",
+                LogSearchMode::Inverse => "inverse",
+                LogSearchMode::Find => "find",
+            }
+            .to_string();
+            let time_range = encode_log_time_range(self.log_time_range);
+            let (line_wrap, show_histogram, regex, case_sensitive) = (
+                self.log_line_wrap,
+                self.log_show_histogram,
+                self.log_regex,
+                self.log_case_sensitive,
+            );
+            window.defer(cx, move |w, cx| {
+                oa(
+                    DetailAction::SaveLogViewerState {
+                        format,
+                        timestamp,
+                        line_wrap,
+                        show_histogram,
+                        search_mode,
+                        regex,
+                        case_sensitive,
+                        time_range,
+                    },
+                    w,
+                    cx,
+                );
+            });
+        }
+        if self.labels_collapsed != self.last_emitted_labels_collapsed {
+            self.last_emitted_labels_collapsed = self.labels_collapsed;
+            let oa = on_action.clone();
+            let kind = self.spec.kind.clone();
+            let collapsed = self.labels_collapsed;
+            window.defer(cx, move |w, cx| {
+                oa(DetailAction::SaveLabelsCollapsed { kind, collapsed }, w, cx);
+            });
+        }
+        if let Some((title, message, is_error)) = self.pending_toast_emit.take() {
+            let oa = on_action.clone();
+            window.defer(cx, move |w, cx| {
+                oa(DetailAction::Toast { title, message, is_error }, w, cx);
+            });
+        }
+
         let severity = self.item.as_ref().map(|i| i.severity).unwrap_or(StatusSeverity::Neutral);
         let age_str = self
             .item
@@ -1168,197 +1927,371 @@ impl ResourceDetailView {
             .map(format_age)
             .unwrap_or_default();
 
-        // Action buttons (rendered on the right side of the sub-tab strip, matching Aptakube)
+        // Sub-tab right action bar (1:1 Aptakube `Ir` TabActions portal: strictly scoped to active sub-tab!)
+        let is_overview_tab = if self.spec.is_helm_virtual {
+            self.helm_subtab == HelmSubTab::Overview
+        } else {
+            !self.show_revisions_tab
+                && self.active_container_tab.is_none()
+                && self.subtab == DetailSubTab::Overview
+        };
+        let is_yaml_tab = !self.spec.is_helm_virtual
+            && !self.show_revisions_tab
+            && self.active_container_tab.is_none()
+            && self.subtab == DetailSubTab::Yaml;
+        let is_container_tab = self.spec.kind == "Pod" && self.active_container_tab.is_some();
+
         let mut actions = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
-        if matches!(
-            self.spec.kind.as_str(),
-            "Pod" | "Service" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
-        ) {
-            if let Some(ns) = self.namespace.clone() {
-                let port_ptr = if self.spec.kind == "Pod" {
-                    "/spec/containers/0/ports/0/containerPort"
-                } else if self.spec.kind == "Service" {
-                    "/spec/ports/0/port"
-                } else {
-                    "/spec/template/spec/containers/0/ports/0/containerPort"
-                };
-                let first_port = self
-                    .raw
-                    .as_ref()
-                    .and_then(|r| r.pointer(port_ptr))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(80) as u16;
-                let (pf_kind, pf_name) = if self.spec.kind == "DaemonSet" {
-                    if let Some(first_pod) = self.related_pods.first() {
-                        ("Pod".to_string(), first_pod.name.clone())
+        if is_overview_tab {
+            if matches!(
+                self.spec.kind.as_str(),
+                "Pod" | "Service" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
+            ) {
+                if let Some(ns) = self.namespace.clone() {
+                    let port_ptr = if self.spec.kind == "Pod" {
+                        "/spec/containers/0/ports/0/containerPort"
+                    } else if self.spec.kind == "Service" {
+                        "/spec/ports/0/port"
+                    } else {
+                        "/spec/template/spec/containers/0/ports/0/containerPort"
+                    };
+                    let first_port = self
+                        .raw
+                        .as_ref()
+                        .and_then(|r| r.pointer(port_ptr))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(80) as u16;
+                    let (pf_kind, pf_name) = if self.spec.kind == "DaemonSet" {
+                        if let Some(first_pod) = self.related_pods.first() {
+                            ("Pod".to_string(), first_pod.name.clone())
+                        } else {
+                            (self.spec.kind.clone(), self.name.clone())
+                        }
                     } else {
                         (self.spec.kind.clone(), self.name.clone())
-                    }
-                } else {
-                    (self.spec.kind.clone(), self.name.clone())
-                };
-                let oa_pf = on_action.clone();
-                let c = self.context.clone();
+                    };
+                    let oa_pf = on_action.clone();
+                    let c = self.context.clone();
+                    actions = actions.child(
+                        btn_ghost("det-pf-btn", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_pf(
+                                    DetailAction::OpenPortForward {
+                                        context: c.clone(),
+                                        namespace: ns.clone(),
+                                        kind: pf_kind.clone(),
+                                        name: pf_name.clone(),
+                                        port: first_port,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_svg("icons/plug.svg", 15.0, theme.icon_default)),
+                    );
+                }
+            }
+            if self.spec.kind == "Node" {
+                let unsched = self.raw.as_ref().and_then(|r| r.pointer("/spec/unschedulable")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let oa_ns = on_action.clone();
+                let (c2, n2) = (self.context.clone(), self.name.clone());
                 actions = actions.child(
-                    btn_ghost("det-pf-btn", theme)
+                    btn_ghost("det-node-shell", theme)
                         .size(px(28.0))
                         .p_0()
                         .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_pf(
-                                DetailAction::OpenPortForward {
+                            oa_ns(DetailAction::OpenNodeShell { context: c2.clone(), node: n2.clone() }, window, cx);
+                        }))
+                        .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
+                );
+                let oa_cd = on_action.clone();
+                let (c, n) = (self.context.clone(), self.name.clone());
+                actions = actions.child(
+                    btn_ghost("det-cordon", theme)
+                        .size(px(28.0))
+                        .p_0()
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_cd(DetailAction::ToggleCordon { context: c.clone(), name: n.clone(), unschedulable: !unsched }, window, cx);
+                        }))
+                        .child(icon_svg(
+                            if unsched { "icons/unlock.svg" } else { "icons/lock.svg" },
+                            15.0,
+                            if unsched { theme.warning_icon } else { theme.icon_default },
+                        )),
+                );
+                let oa_dr = on_action.clone();
+                let (c_dr, n_dr) = (self.context.clone(), self.name.clone());
+                actions = actions.child(
+                    btn_outline("det-drain", "Drain", theme)
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .text_size(px(12.0))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_dr(DetailAction::DrainNode { context: c_dr.clone(), name: n_dr.clone() }, window, cx);
+                        })),
+                );
+            }
+            if self.spec.supports_scale() {
+                if let Some(ns) = self.namespace.clone() {
+                    let reps = self.raw.as_ref().and_then(|r| r.pointer("/spec/replicas")).and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let oa_sc = on_action.clone();
+                    let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
+                    actions = actions.child(
+                        btn_ghost("det-scale", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_sc(DetailAction::Scale { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone(), replicas: reps }, window, cx);
+                            }))
+                            .child(icon_svg("icons/sliders.svg", 15.0, theme.icon_default)),
+                    );
+                }
+            }
+            if self.spec.supports_restart() {
+                if let Some(ns) = self.namespace.clone() {
+                    let oa_rs = on_action.clone();
+                    let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
+                    actions = actions.child(
+                        btn_ghost("det-restart", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_rs(DetailAction::Restart { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
+                            }))
+                            .child(icon_svg("icons/refresh.svg", 15.0, theme.icon_default)),
+                    );
+                }
+            }
+            if self.spec.kind == "CronJob" {
+                if let Some(ns) = self.namespace.clone() {
+                    let suspended = self
+                        .raw
+                        .as_ref()
+                        .and_then(|r| r.pointer("/spec/suspend"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let oa_tr = on_action.clone();
+                    let (c, ns_tr, nm) = (self.context.clone(), ns.clone(), self.name.clone());
+                    actions = actions.child(
+                        btn_ghost("det-trigger", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_tr(DetailAction::TriggerCronJob { context: c.clone(), namespace: ns_tr.clone(), name: nm.clone() }, window, cx);
+                            }))
+                            .child(icon_svg("icons/play.svg", 15.0, theme.icon_default)),
+                    );
+                    let oa_sus = on_action.clone();
+                    let (c_s, ns_s, nm_s) = (self.context.clone(), ns, self.name.clone());
+                    actions = actions.child(
+                        btn_ghost("det-cj-suspend", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_sus(
+                                    DetailAction::ToggleCronJobSuspend {
+                                        context: c_s.clone(),
+                                        namespace: ns_s.clone(),
+                                        name: nm_s.clone(),
+                                        suspend: !suspended,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_svg(
+                                if suspended { "icons/play.svg" } else { "icons/pause.svg" },
+                                15.0,
+                                if suspended { theme.warning_icon } else { theme.icon_default },
+                            )),
+                    );
+                }
+            }
+            if self.spec.is_helm_virtual {
+                if let Some(ns) = self.namespace.clone() {
+                    let cur_rev = self.helm_decoded.as_ref().map(|h| h.version).unwrap_or(1);
+                    if cur_rev > 1 {
+                        let oa_rb = on_action.clone();
+                        let (c_rb, ns_rb, nm_rb) = (self.context.clone(), ns.clone(), self.name.clone());
+                        actions = actions.child(
+                            btn_outline("det-helm-rollback", "Rollback", theme)
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .text_size(px(12.0))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    oa_rb(
+                                        DetailAction::HelmRollback {
+                                            context: c_rb.clone(),
+                                            namespace: ns_rb.clone(),
+                                            name: nm_rb.clone(),
+                                            revision: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                    let oa_un = on_action.clone();
+                    let (c_un, ns_un, nm_un) = (self.context.clone(), ns, self.name.clone());
+                    actions = actions.child(
+                        no_window_drag(
+                            div()
+                                .id("det-helm-uninstall")
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.danger_bg_subtle))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    oa_un(
+                                        DetailAction::HelmUninstall {
+                                            context: c_un.clone(),
+                                            namespace: ns_un.clone(),
+                                            name: nm_un.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
+                        ),
+                    );
+                }
+            }
+            if let Some(reconcile_label) = self.spec.supports_reconcile() {
+                let oa_rec = on_action.clone();
+                let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
+                actions = actions.child(
+                    btn_outline("det-reconcile", reconcile_label, theme)
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .text_size(px(12.0))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_rec(
+                                DetailAction::Reconcile {
                                     context: c.clone(),
                                     namespace: ns.clone(),
-                                    kind: pf_kind.clone(),
-                                    name: pf_name.clone(),
-                                    port: first_port,
+                                    spec: sp.clone(),
+                                    name: nm.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            if !self.spec.is_helm_virtual {
+                let oa_del = on_action.clone();
+                let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
+                actions = actions.child(
+                    no_window_drag(
+                        div()
+                            .id("det-delete")
+                            .size(px(28.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.danger_bg_subtle))
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_del(DetailAction::Delete { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
+                            }))
+                            .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
+                    ),
+                );
+            }
+        } else if is_container_tab {
+            if let (Some(ns), Some(ctr_name)) = (self.namespace.clone(), self.active_container_tab.clone()) {
+                let oa_sh = on_action.clone();
+                let (c_sh, p_sh) = (self.context.clone(), self.name.clone());
+                actions = actions.child(
+                    btn_ghost("det-ctr-shell", theme)
+                        .size(px(28.0))
+                        .p_0()
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_sh(
+                                DetailAction::OpenShell {
+                                    context: c_sh.clone(),
+                                    namespace: ns.clone(),
+                                    pod: p_sh.clone(),
+                                    container: Some(ctr_name.clone()),
                                 },
                                 window,
                                 cx,
                             );
                         }))
-                        .child(icon_svg("icons/plug.svg", 15.0, theme.icon_default)),
+                        .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
                 );
             }
-        }
-        if self.spec.kind == "Node" {
-            let unsched = self.raw.as_ref().and_then(|r| r.pointer("/spec/unschedulable")).and_then(|v| v.as_bool()).unwrap_or(false);
-            let oa_ns = on_action.clone();
-            let (c2, n2) = (self.context.clone(), self.name.clone());
+        } else if is_yaml_tab {
+            let oa_copy_yaml = on_action.clone();
             actions = actions.child(
-                btn_ghost("det-node-shell", theme)
+                btn_ghost("det-yaml-copy", theme)
                     .size(px(28.0))
                     .p_0()
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_ns(DetailAction::OpenNodeShell { context: c2.clone(), node: n2.clone() }, window, cx);
-                    }))
-                    .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
-            );
-            let oa_cd = on_action.clone();
-            let (c, n) = (self.context.clone(), self.name.clone());
-            actions = actions.child(
-                btn_ghost("det-cordon", theme)
-                    .size(px(28.0))
-                    .p_0()
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_cd(DetailAction::ToggleCordon { context: c.clone(), name: n.clone(), unschedulable: !unsched }, window, cx);
-                    }))
-                    .child(icon_svg(
-                        if unsched { "icons/unlock.svg" } else { "icons/lock.svg" },
-                        15.0,
-                        if unsched { theme.warning_icon } else { theme.icon_default },
-                    )),
-            );
-        }
-        if self.spec.supports_scale() {
-            if let Some(ns) = self.namespace.clone() {
-                let reps = self.raw.as_ref().and_then(|r| r.pointer("/spec/replicas")).and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                let oa_sc = on_action.clone();
-                let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
-                actions = actions.child(
-                    btn_ghost("det-scale", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_sc(DetailAction::Scale { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone(), replicas: reps }, window, cx);
-                        }))
-                        .child(icon_svg("icons/sliders.svg", 15.0, theme.icon_default)),
-                );
-            }
-        }
-        if self.spec.supports_restart() {
-            if let Some(ns) = self.namespace.clone() {
-                let oa_rs = on_action.clone();
-                let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
-                actions = actions.child(
-                    btn_ghost("det-restart", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_rs(DetailAction::Restart { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
-                        }))
-                        .child(icon_svg("icons/refresh.svg", 15.0, theme.icon_default)),
-                );
-            }
-        }
-        if self.spec.kind == "CronJob" {
-            if let Some(ns) = self.namespace.clone() {
-                let oa_tr = on_action.clone();
-                let (c, nm) = (self.context.clone(), self.name.clone());
-                actions = actions.child(
-                    btn_ghost("det-trigger", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_tr(DetailAction::TriggerCronJob { context: c.clone(), namespace: ns.clone(), name: nm.clone() }, window, cx);
-                        }))
-                        .child(icon_svg("icons/play.svg", 15.0, theme.icon_default)),
-                );
-            }
-        }
-        if let Some(reconcile_label) = self.spec.supports_reconcile() {
-            let oa_rec = on_action.clone();
-            let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
-            actions = actions.child(
-                btn_outline("det-reconcile", reconcile_label, theme)
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .text_size(px(12.0))
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_rec(
-                            DetailAction::Reconcile {
-                                context: c.clone(),
-                                namespace: ns.clone(),
-                                spec: sp.clone(),
-                                name: nm.clone(),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let txt = this.yaml_editor.read(cx).value();
+                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                        oa_copy_yaml(
+                            DetailAction::Toast {
+                                title: "YAML copied".into(),
+                                message: None,
+                                is_error: false,
                             },
                             window,
                             cx,
                         );
-                    })),
+                    }))
+                    .child(icon_svg("icons/copy.svg", 14.5, theme.icon_default)),
             );
-        }
-        if !self.spec.supports_restart() {
+            let is_editing = self.yaml_editing;
             actions = actions.child(
-                btn_ghost("det-refresh", theme)
+                btn_ghost("det-yaml-edit", theme)
                     .size(px(28.0))
                     .p_0()
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                    .child(icon_svg("icons/refresh.svg", 14.0, theme.icon_muted)),
-            );
-        }
-        if !self.spec.is_helm_virtual {
-            let oa_del = on_action.clone();
-            let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
-            actions = actions.child(
-                no_window_drag(
-                    div()
-                        .id("det-delete")
-                        .size(px(28.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.danger_bg_subtle))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_del(DetailAction::Delete { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
-                        }))
-                        .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
-                ),
+                    .when(is_editing, |el| el.bg(theme.brand_subtle))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.yaml_editing {
+                            this.enter_yaml_edit(cx);
+                        }
+                        let fh = this.yaml_editor.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    }))
+                    .child(icon_svg(
+                        "icons/edit.svg",
+                        15.0,
+                        if is_editing { theme.brand_400 } else { theme.icon_default },
+                    )),
             );
         }
 
-        // Aptakube-style Header: breadcrumb (`context · Kind`) + large (`namespace / name` or `name`) + copy + status dot + age
+        // 1:1 Aptakube Detail Header (`FR`): left = breadcrumb + title + copy + dot + age, right = [RefreshMetrics?] [Permalink]
         let oa_list = on_action.clone();
         let oa_copy_name = on_action.clone();
+        let oa_perm = on_action.clone();
         let list_path = self.spec.path.clone();
         let name_copy = self.name.clone();
         let ns_prefix = self.namespace.clone().filter(|ns| !ns.is_empty());
+        let show_refresh_metrics = Self::supports_metrics(&self.spec.kind);
+        let detail_permalink = format!(
+            "skiff://new_window/explore/{}/{}/{}/{}",
+            self.context,
+            self.namespace.as_deref().unwrap_or("_"),
+            self.spec.path,
+            self.name
+        );
         let header = window_header_bar(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .items_start()
+                .justify_between()
+                .gap(px(8.0))
                 .px(px(14.0))
                 .pt(px(8.0))
                 .pb(px(4.0))
@@ -1367,75 +2300,115 @@ impl ResourceDetailView {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(12.0))
-                    .child(div().text_color(theme.text_subtle).child(self.context.clone()))
-                    .child(div().text_color(theme.text_placeholder).child("·"))
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        no_window_drag(
-                            div()
-                                .id("det-kind-link")
-                                .text_color(theme.brand_400)
-                                .hover(|s| s.underline())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |_, _, w, cx| {
-                                    oa_list(DetailAction::OpenList(list_path.clone()), w, cx);
-                                }))
-                                .child(self.spec.kind.clone()),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .child(div().text_color(theme.text_subtle).child(self.context.clone()))
+                            .child(div().text_color(theme.text_placeholder).child("·"))
+                            .child(
+                                no_window_drag(
+                                    div()
+                                        .id("det-kind-link")
+                                        .text_color(theme.brand_400)
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_list(DetailAction::OpenList(list_path.clone()), w, cx);
+                                        }))
+                                        .child(self.spec.kind.clone()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(5.0))
+                                    .min_w_0()
+                                    .text_size(px(20.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .when_some(ns_prefix, |el, ns| {
+                                        el.child(div().text_color(theme.text_muted).child(ns))
+                                            .child(div().text_color(theme.text_subtle).child("/"))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_default)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(self.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                btn_ghost("det-copy-name", theme)
+                                    .size(px(24.0))
+                                    .p_0()
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
+                                        oa_copy_name(
+                                            DetailAction::Toast {
+                                                title: "Copied name".into(),
+                                                message: None,
+                                                is_error: false,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon_svg("icons/copy.svg", 15.0, theme.icon_muted)),
+                            )
+                            .child(status_dot(severity, 8.0, theme))
+                            .when(!age_str.is_empty(), |el| {
+                                el.child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(age_str))
+                            }),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .min_w_0()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .pt(px(2.0))
+                    .when(show_refresh_metrics, |el| {
+                        el.child(
+                            btn_refresh_metrics("det-refresh-metrics", theme)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_metrics_manual(cx);
+                                })),
+                        )
+                    })
                     .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(5.0))
-                            .min_w_0()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .when_some(ns_prefix, |el, ns| {
-                                el.child(div().text_color(theme.text_muted).child(ns))
-                                    .child(div().text_color(theme.text_subtle).child("/"))
-                            })
-                            .child(
-                                div()
-                                    .text_color(theme.text_default)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(self.name.clone()),
-                            ),
-                    )
-                    .child(
-                        btn_ghost("det-copy-name", theme)
-                            .size(px(24.0))
-                            .p_0()
-                            .on_click(cx.listener(move |_, _, w, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
-                                oa_copy_name(
+                        btn_copy_permalink("det-permalink", theme).on_click(cx.listener(
+                            move |_, _, w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(detail_permalink.clone()));
+                                oa_perm(
                                     DetailAction::Toast {
-                                        title: "Copied name".into(),
+                                        title: "Permalink copied to clipboard".into(),
                                         message: None,
                                         is_error: false,
                                     },
                                     w,
                                     cx,
                                 );
-                            }))
-                            .child(icon_svg("icons/copy.svg", 15.0, theme.icon_muted)),
-                    )
-                    .child(status_dot(severity, 8.0, theme))
-                    .when(!age_str.is_empty(), |el| {
-                        el.child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(age_str))
-                    }),
+                            },
+                        )),
+                    ),
             );
 
         // Sub-tab strip (tabs left, action toolbar right — matching Aptakube, with per-container tabs for Pod and Revisions for Deployment!)
@@ -1470,89 +2443,250 @@ impl ResourceDetailView {
             Vec::new()
         };
 
+        let tab_seq = self.tab_transition_seq;
+        let active_bar = |id: gpui::SharedString, color: gpui::Hsla| {
+            div()
+                .id(id)
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(2.0))
+                .bg(color)
+                .with_animation(
+                    ("tab-bar-in", tab_seq),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t),
+                )
+        };
+
         let mut tab_items = div().flex().items_center().gap(px(8.0)).h_full();
-        for &(st, label) in &tabs {
-            let active = !self.show_revisions_tab && self.active_container_tab.is_none() && self.subtab == st;
-            tab_items = tab_items.child(
-                div()
-                    .id(gpui::SharedString::from(format!("det-tab-{label}")))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px(px(6.0))
-                    .border_b_2()
-                    .border_color(if active { theme.bg_inverse } else { theme.transparent() })
-                    .text_size(px(14.0))
-                    .font_weight(if active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                    .text_color(if active { theme.text_default } else { theme.text_subtle })
-                    .hover(|s| s.text_color(theme.text_default))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_revisions_tab = false;
-                        this.active_container_tab = None;
-                        this.subtab = st;
-                        if st == DetailSubTab::Logs {
-                            this.start_logs(cx);
-                        } else if st == DetailSubTab::Files {
-                            this.load_files(this.files_path.clone(), cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-            // Insert Revisions tab right after Overview for Deployment, StatefulSet, and DaemonSet (matching Aptakube!)
-            if st == DetailSubTab::Overview && matches!(self.spec.kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") {
-                let is_rev_active = self.show_revisions_tab;
+        if self.spec.is_helm_virtual {
+            for (hst, label) in [
+                (HelmSubTab::Overview, "Overview"),
+                (HelmSubTab::Resources, "Resources"),
+                (HelmSubTab::History, "History"),
+                (HelmSubTab::Notes, "Notes"),
+            ] {
+                let active = self.helm_subtab == hst;
                 tab_items = tab_items.child(
                     div()
-                        .id("det-tab-revisions")
+                        .id(gpui::SharedString::from(format!("det-helm-tab-{label}")))
+                        .relative()
                         .h_full()
                         .flex()
                         .items_center()
                         .px(px(6.0))
-                        .border_b_2()
-                        .border_color(if is_rev_active { theme.bg_inverse } else { theme.transparent() })
                         .text_size(px(14.0))
-                        .font_weight(if is_rev_active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                        .text_color(if is_rev_active { theme.text_default } else { theme.text_subtle })
+                        .font_weight(if active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                        .text_color(if active { theme.text_default } else { theme.text_subtle })
                         .hover(|s| s.text_color(theme.text_default))
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_container_tab = None;
-                            this.show_revisions_tab = true;
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.helm_subtab != hst {
+                                this.helm_subtab = hst;
+                                this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                                cx.notify();
+                            }
                         }))
-                        .child("Revisions"),
+                        .child(label)
+                        .when(active, |el| el.child(active_bar(gpui::SharedString::from(format!("det-helm-bar-{label}")), theme.bg_inverse))),
                 );
             }
-            // Insert per-container tabs right after Overview for Pod (matching Aptakube!)
-            if st == DetailSubTab::Overview && !pod_container_names.is_empty() {
-                for (ci, cname) in pod_container_names.iter().enumerate() {
-                    let is_c_active = self.active_container_tab.as_deref() == Some(cname.as_str());
-                    let cn_click = cname.clone();
+        } else {
+            for &(st, label) in &tabs {
+                let active = !self.show_revisions_tab && self.active_container_tab.is_none() && self.subtab == st;
+                tab_items = tab_items.child(
+                    div()
+                        .id(gpui::SharedString::from(format!("det-tab-{label}")))
+                        .relative()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .px(px(6.0))
+                        .text_size(px(14.0))
+                        .font_weight(if active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                        .text_color(if active { theme.text_default } else { theme.text_subtle })
+                        .hover(|s| s.text_color(theme.text_default))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.show_revisions_tab || this.active_container_tab.is_some() || this.subtab != st {
+                                this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                            }
+                            this.show_revisions_tab = false;
+                            this.active_container_tab = None;
+                            this.subtab = st;
+                            if st == DetailSubTab::Logs {
+                                this.start_logs(cx);
+                            } else if st == DetailSubTab::Files {
+                                this.load_files(this.files_path.clone(), cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(label)
+                        .when(active, |el| el.child(active_bar(gpui::SharedString::from(format!("det-tab-bar-{label}")), theme.bg_inverse))),
+                );
+                // Insert Revisions tab right after Overview for Deployment, StatefulSet, and DaemonSet (matching Aptakube!)
+                if st == DetailSubTab::Overview && matches!(self.spec.kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") {
+                    let is_rev_active = self.show_revisions_tab;
                     tab_items = tab_items.child(
                         div()
-                            .id(("det-ctr-tab", ci))
+                            .id("det-tab-revisions")
+                            .relative()
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
                             .px(px(6.0))
-                            .border_b_2()
-                            .border_color(if is_c_active { theme.bg_inverse } else { theme.transparent() })
                             .text_size(px(14.0))
-                            .font_weight(if is_c_active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
-                            .text_color(if is_c_active { theme.text_default } else { theme.text_subtle })
+                            .font_weight(if is_rev_active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                            .text_color(if is_rev_active { theme.text_default } else { theme.text_subtle })
                             .hover(|s| s.text_color(theme.text_default))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_revisions_tab = false;
-                                this.active_container_tab = Some(cn_click.clone());
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.show_revisions_tab {
+                                    this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                                }
+                                this.active_container_tab = None;
+                                this.show_revisions_tab = true;
                                 cx.notify();
                             }))
-                            .child(icon_svg("icons/layers.svg", 13.5, if is_c_active { theme.text_default } else { theme.icon_muted }))
-                            .child(cname.clone()),
+                            .child("Revisions")
+                            .when(is_rev_active, |el| el.child(active_bar("det-rev-bar".into(), theme.bg_inverse))),
                     );
+                }
+                // Insert per-container tabs right after Overview for Pod (1:1 Aptakube: >3 containers collapses into `Containers ▾` dropdown!)
+                if st == DetailSubTab::Overview && !pod_container_names.is_empty() {
+                    if pod_container_names.len() > 3 {
+                        let is_c_active = self.active_container_tab.is_some();
+                        let menu_open = self.containers_menu_open;
+                        let trigger_label = self
+                            .active_container_tab
+                            .clone()
+                            .unwrap_or_else(|| format!("Containers ({})", pod_container_names.len()));
+                        let mut c_dropdown = div()
+                            .id("det-ctr-dd-wrap")
+                            .relative()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("det-ctr-dd-btn")
+                                    .relative()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(6.0))
+                                    .text_size(px(14.0))
+                                    .font_weight(if is_c_active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                                    .text_color(if is_c_active { theme.text_default } else { theme.text_subtle })
+                                    .hover(|s| s.text_color(theme.text_default))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.containers_menu_open = !this.containers_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("icons/layers.svg", 13.5, if is_c_active { theme.text_default } else { theme.icon_muted }))
+                                    .child(trigger_label)
+                                    .child(icon_svg("icons/chevron-down.svg", 11.5, theme.icon_muted))
+                                    .when(is_c_active, |el| el.child(active_bar("det-ctr-dd-bar".into(), theme.bg_inverse))),
+                            );
+
+                        if menu_open {
+                            let mut pop = div()
+                                .id("det-ctr-dd-pop")
+                                .occlude()
+                                .absolute()
+                                .top(px(36.0))
+                                .left_0()
+                                .min_w(px(210.0))
+                                .max_h(px(280.0))
+                                .overflow_y_scroll()
+                                .p(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_default)
+                                .border_1()
+                                .border_color(theme.border_default)
+                                .shadow_lg()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                            let mut list = div().w_full().flex().flex_col().gap(px(1.0));
+                            for (ci, cname) in pod_container_names.iter().enumerate() {
+                                let is_sel = self.active_container_tab.as_deref() == Some(cname.as_str());
+                                let cn_click = cname.clone();
+                                list = list.child(
+                                    div()
+                                        .id(("det-ctr-opt", ci))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(if is_sel { theme.bg_muted } else { theme.transparent() })
+                                        .hover(|s| s.bg(theme.bg_hover))
+                                        .cursor_pointer()
+                                        .text_size(px(13.5))
+                                        .text_color(if is_sel { theme.text_default } else { theme.text_muted })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.show_revisions_tab = false;
+                                            this.active_container_tab = Some(cn_click.clone());
+                                            this.containers_menu_open = false;
+                                            this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg("icons/layers.svg", 13.0, if is_sel { theme.brand_400 } else { theme.icon_muted }))
+                                        .child(cname.clone()),
+                                );
+                            }
+                            pop = pop.child(list);
+                            c_dropdown = c_dropdown.child(
+                                deferred(
+                                    pop.with_animation(
+                                        "det-ctr-pop-in",
+                                        Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                                        |el, t| el.opacity(t).mt(px((1.0 - t) * -4.0)),
+                                    ),
+                                )
+                                .with_priority(2),
+                            );
+                        }
+                        tab_items = tab_items.child(c_dropdown);
+                    } else {
+                        for (ci, cname) in pod_container_names.iter().enumerate() {
+                            let is_c_active = self.active_container_tab.as_deref() == Some(cname.as_str());
+                            let cn_click = cname.clone();
+                            tab_items = tab_items.child(
+                                div()
+                                    .id(("det-ctr-tab", ci))
+                                    .relative()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(6.0))
+                                    .text_size(px(14.0))
+                                    .font_weight(if is_c_active { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                                    .text_color(if is_c_active { theme.text_default } else { theme.text_subtle })
+                                    .hover(|s| s.text_color(theme.text_default))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.active_container_tab.as_deref() != Some(cn_click.as_str()) {
+                                            this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                                        }
+                                        this.show_revisions_tab = false;
+                                        this.active_container_tab = Some(cn_click.clone());
+                                        this.containers_menu_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("icons/layers.svg", 13.5, if is_c_active { theme.text_default } else { theme.icon_muted }))
+                                    .child(cname.clone())
+                                    .when(is_c_active, |el| el.child(active_bar(gpui::SharedString::from(format!("det-ctr-bar-{ci}")), theme.bg_inverse))),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1575,6 +2709,8 @@ impl ResourceDetailView {
             empty_state("icons/kubernetes.svg", "Failed to load resource", err.clone(), theme).into_any_element()
         } else if self.loading && self.raw.is_none() {
             div().p(px(24.0)).text_size(px(12.5)).text_color(theme.text_subtle).child("Loading resource…").into_any_element()
+        } else if self.spec.is_helm_virtual {
+            self.render_helm_release_view(theme, on_action, cx).into_any_element()
         } else if self.show_revisions_tab {
             self.render_revisions(theme, on_action, cx).into_any_element()
         } else if let Some(ctr_name) = self.active_container_tab.clone() {
@@ -1583,7 +2719,7 @@ impl ResourceDetailView {
             match self.subtab {
                 DetailSubTab::Overview => self.render_overview(theme, on_action, cx).into_any_element(),
                 DetailSubTab::Logs => self.render_logs(log_prefs, theme, on_action.clone(), cx).into_any_element(),
-                DetailSubTab::Files => self.render_files(theme, cx).into_any_element(),
+                DetailSubTab::Files => self.render_files(theme, on_action, cx).into_any_element(),
                 DetailSubTab::Yaml => self.render_yaml(theme, on_action, cx).into_any_element(),
                 DetailSubTab::Events => self.render_events(theme).into_any_element(),
             }
@@ -1602,9 +2738,14 @@ impl ResourceDetailView {
             .overflow_hidden()
             .bg(theme.bg_default)
             .track_focus(&self.focus_handle)
-            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, w, cx| {
+                if this.containers_menu_open || this.files_pod_menu_open {
+                    this.containers_menu_open = false;
+                    this.files_pod_menu_open = false;
+                    cx.notify();
+                }
                 w.focus(&fh_click, cx);
-            })
+            }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if let Some(drag) = this.hscroll_drag {
                     if ev.pressed_button != Some(MouseButton::Left) {
@@ -1636,22 +2777,63 @@ impl ResourceDetailView {
                     cx.notify();
                 }
             }))
-            // Detail keyboard shortcuts: e=YAML, l=Logs, Left/Right cycles sub-tabs
+            // Detail keyboard shortcuts: Cmd/Ctrl+C copies selected log lines, Escape clears selection, e=YAML, l=Logs, Left/Right cycles sub-tabs
             .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, w, cx| {
                 if this.yaml_editing || this.log_filter_input.read(cx).focus_handle(cx).is_focused(w) {
+                    return;
+                }
+                if crate::theme::is_primary_modifier(&ev.keystroke.modifiers) {
+                    match ev.keystroke.key.as_str() {
+                        "e" if !this.spec.is_helm_virtual
+                            && !this.show_revisions_tab
+                            && this.active_container_tab.is_none()
+                            && this.subtab == DetailSubTab::Yaml =>
+                        {
+                            this.enter_yaml_edit(cx);
+                            let fh = this.yaml_editor.read(cx).focus_handle(cx);
+                            w.focus(&fh, cx);
+                            cx.stop_propagation();
+                        }
+                        "c" if this.subtab == DetailSubTab::Logs && !this.log_selected_rows.is_empty() => {
+                            let mut idxs: Vec<usize> = this.log_selected_rows.iter().copied().collect();
+                            idxs.sort_unstable();
+                            let txt = idxs
+                                .iter()
+                                .filter_map(|&i| this.log_visible_lines_cache.get(i).cloned())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if !txt.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                            }
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
                     return;
                 }
                 if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control {
                     return;
                 }
                 match ev.keystroke.key.as_str() {
+                    "escape" if this.subtab == DetailSubTab::Logs && !this.log_selected_rows.is_empty() => {
+                        this.log_selected_rows.clear();
+                        this.log_sel_anchor = None;
+                        this.log_dragging_sel = false;
+                        cx.notify();
+                    }
                     "e" => {
+                        if this.show_revisions_tab || this.active_container_tab.is_some() || this.subtab != DetailSubTab::Yaml {
+                            this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                        }
                         this.show_revisions_tab = false;
                         this.active_container_tab = None;
                         this.subtab = DetailSubTab::Yaml;
                         cx.notify();
                     }
                     "l" if this.spec.supports_logs() => {
+                        if this.show_revisions_tab || this.active_container_tab.is_some() || this.subtab != DetailSubTab::Logs {
+                            this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
+                        }
                         this.show_revisions_tab = false;
                         this.active_container_tab = None;
                         this.subtab = DetailSubTab::Logs;
@@ -1660,6 +2842,7 @@ impl ResourceDetailView {
                     }
                     "left" => {
                         if let Some(pos) = tab_order_k.iter().position(|t| *t == this.subtab) {
+                            this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
                             this.show_revisions_tab = false;
                             this.active_container_tab = None;
                             let prev = (pos + tab_order_k.len() - 1) % tab_order_k.len();
@@ -1674,6 +2857,7 @@ impl ResourceDetailView {
                     }
                     "right" => {
                         if let Some(pos) = tab_order_k.iter().position(|t| *t == this.subtab) {
+                            this.tab_transition_seq = this.tab_transition_seq.wrapping_add(1);
                             this.show_revisions_tab = false;
                             this.active_container_tab = None;
                             let next = (pos + 1) % tab_order_k.len();
@@ -1691,7 +2875,500 @@ impl ResourceDetailView {
             }))
             .child(header)
             .child(tab_strip)
-            .child(div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden().child(content))
+            .child(
+                div()
+                    .id("det-subtab-body")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
+    }
+
+    /// 1:1 Aptakube Helm Release Detail View (`Overview`, `Resources`, `History`, `Notes`),
+    /// fully memoized & virtualized with `uniform_list` for locked 120fps scrolling on large releases (e.g. ArgoCD).
+    fn render_helm_release_view(
+        &mut self,
+        theme: &ThemePalette,
+        on_action: impl Fn(DetailAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(info) = self.helm_decoded.clone() else {
+            return div()
+                .id("helm-det-empty")
+                .size_full()
+                .p(px(16.0))
+                .text_size(px(14.0))
+                .text_color(theme.text_subtle)
+                .child(if self.raw.is_some() {
+                    "Unable to decode Helm release payload."
+                } else {
+                    "Loading Helm release…"
+                })
+                .into_any_element();
+        };
+
+        match self.helm_subtab {
+            HelmSubTab::Overview => {
+                let status_display = format_helm_status(&info.status);
+                let sev = self.item.as_ref().map(|i| i.severity).unwrap_or(StatusSeverity::Neutral);
+                let (_, _, st_color, _) = theme.severity_colors(sev);
+                let chart_str = if info.chart_version.is_empty() {
+                    info.chart_name.clone()
+                } else {
+                    format!("{}-{}", info.chart_name, info.chart_version)
+                };
+                let app_ver = if info.app_version.is_empty() {
+                    "-".to_string()
+                } else {
+                    info.app_version.clone()
+                };
+
+                let values_copy = self.helm_values_yaml.clone();
+                let oa_copy = on_action.clone();
+                let line_count = self.helm_values_lines.len();
+                let inc_def = self.helm_include_defaults;
+                let theme_c = *theme;
+                let line_num_color: gpui::Hsla = if theme.is_dark {
+                    gpui::rgb(0x858585).into()
+                } else {
+                    theme.text_placeholder
+                };
+
+                let mut val_list = uniform_list(
+                    "helm-values-ulist",
+                    line_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                        let mut rows = Vec::with_capacity(range.len());
+                        for li in range {
+                            if let Some(line) = this.helm_values_lines.get(li) {
+                                rows.push(
+                                    div()
+                                        .id(("helm-val-ln", li))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(21.0))
+                                        .px(px(10.0))
+                                        .gap(px(12.0))
+                                        .whitespace_nowrap()
+                                        .child(
+                                            div()
+                                                .w(px(42.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_color(line_num_color)
+                                                .child(format!("{}", li + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(crate::ui::yaml_highlight::highlight_yaml_line(line, &theme_c)),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                        rows
+                    }),
+                )
+                .size_full()
+                .py(px(8.0))
+                .font_family(crate::theme::MONO_FONT)
+                .text_size(px(14.0))
+                .track_scroll(&self.helm_values_scroll);
+                val_list.style().restrict_scroll_to_axis = Some(true);
+
+                div()
+                    .id("helm-ov-root")
+                    .size_full()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(960.0))
+                            .flex()
+                            .items_start()
+                            .gap(px(24.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Status"))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(st_color)
+                                            .child(status_display),
+                                    ),
+                            )
+                            .child(node_grid_field("Chart", chart_str, theme))
+                            .child(node_grid_field("App Version", app_ver, theme)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .max_w(px(1160.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(14.0))
+                                            .child(section_title("Values", theme))
+                                            .child(
+                                                div()
+                                                    .id("helm-inc-defaults")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.helm_include_defaults = !this.helm_include_defaults;
+                                                        this.rebuild_helm_values_cache();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .size(px(14.0))
+                                                            .rounded(px(3.5))
+                                                            .border_1()
+                                                            .border_color(if inc_def { theme.brand_500 } else { theme.border_strong })
+                                                            .bg(if inc_def { theme.brand_600 } else { theme.bg_card })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .when(inc_def, |el| {
+                                                                el.child(icon_svg("icons/check.svg", 10.0, theme.text_on_color))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(theme.text_muted)
+                                                            .child("Include default values"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        btn_ghost("helm-copy-values", theme)
+                                            .h(px(26.0))
+                                            .px(px(8.0))
+                                            .on_click(cx.listener(move |_, _, w, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(values_copy.clone()));
+                                                oa_copy(
+                                                    DetailAction::Toast {
+                                                        title: "Values copied".into(),
+                                                        message: None,
+                                                        is_error: false,
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted))
+                                            .child("Copy"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(200.0))
+                                    .w_full()
+                                    .rounded(px(6.0))
+                                    .bg(theme.bg_card)
+                                    .border_1()
+                                    .border_color(theme.border_default)
+                                    .overflow_hidden()
+                                    .child(val_list),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            HelmSubTab::Resources => {
+                let count = self.helm_manifest_resources.len();
+                if count == 0 {
+                    return div()
+                        .id("helm-res-empty")
+                        .size_full()
+                        .p(px(16.0))
+                        .text_size(px(14.0))
+                        .text_color(theme.text_subtle)
+                        .child("This Release does not contain resources.")
+                        .into_any_element();
+                }
+
+                let theme_c = *theme;
+                let oa_base = on_action.clone();
+                let mut res_list = uniform_list(
+                    "helm-res-ulist",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let mut rows = Vec::with_capacity(range.len());
+                        for i in range {
+                            let Some(entry) = this.helm_manifest_resources.get(i) else {
+                                continue;
+                            };
+                            let oa_rel = oa_base.clone();
+                            let ctx_c = this.context.clone();
+                            let ns_c = entry.namespace.clone();
+                            let rn_c = entry.name.clone();
+                            let target_spec = entry.spec.clone();
+                            rows.push(
+                                div()
+                                    .id(("helm-res-row", i))
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .max_w(px(960.0))
+                                    .h(px(36.0))
+                                    .border_b_1()
+                                    .border_color(theme_c.border_default)
+                                    .hover(|s| s.bg(theme_c.bg_muted))
+                                    .text_size(px(14.0))
+                                    .child(
+                                        div()
+                                            .id(("helm-res-lk", i))
+                                            .w(px(340.0))
+                                            .flex_shrink_0()
+                                            .pr(px(12.0))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_color(theme_c.brand_400)
+                                            .hover(|s| s.underline())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |_, _, w, cx| {
+                                                oa_rel(
+                                                    DetailAction::OpenRelated {
+                                                        context: ctx_c.clone(),
+                                                        namespace: ns_c.clone(),
+                                                        name: rn_c.clone(),
+                                                        spec: target_spec.clone(),
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(entry.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(200.0))
+                                            .flex_shrink_0()
+                                            .pr(px(12.0))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_color(theme_c.text_muted)
+                                            .child(entry.namespace.clone().unwrap_or_else(|| "-".to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_color(theme_c.text_default)
+                                            .child(entry.kind.clone()),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                        rows
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .track_scroll(&self.helm_resources_scroll);
+                res_list.style().restrict_scroll_to_axis = Some(true);
+
+                div()
+                    .id("helm-res-root")
+                    .size_full()
+                    .px(px(16.0))
+                    .pt(px(12.0))
+                    .pb(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .max_w(px(960.0))
+                            .h(px(36.0))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(14.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(340.0)).flex_shrink_0().pr(px(12.0)).child("Name"))
+                            .child(div().w(px(200.0)).flex_shrink_0().pr(px(12.0)).child("Namespace"))
+                            .child(div().flex_1().min_w_0().child("Kind")),
+                    )
+                    .child(res_list)
+                    .into_any_element()
+            }
+            HelmSubTab::History => {
+                let mut tbl = div().w_full().max_w(px(960.0)).flex().flex_col();
+                tbl = tbl.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(36.0))
+                        .border_b_1()
+                        .border_color(theme.border_default)
+                        .text_size(px(14.0))
+                        .text_color(theme.text_subtle)
+                        .child(div().w(px(96.0)).flex_shrink_0().pr(px(12.0)).child("Revision"))
+                        .child(div().w(px(140.0)).flex_shrink_0().pr(px(12.0)).child("Status"))
+                        .child(div().w(px(240.0)).flex_shrink_0().pr(px(12.0)).child("Chart"))
+                        .child(div().w(px(140.0)).flex_shrink_0().pr(px(12.0)).child("App Version"))
+                        .child(div().flex_1().min_w_0().child("Age"))
+                        .child(div().w(px(90.0)).flex_shrink_0()),
+                );
+
+                let fallback_slice: Vec<ResourceItem> = if self.revisions.is_empty() {
+                    self.item.clone().into_iter().collect()
+                } else {
+                    self.revisions.clone()
+                };
+                let max_rev_num: u64 = fallback_slice
+                    .iter()
+                    .filter_map(|it| it.columns.get(2).and_then(|s| s.parse::<u64>().ok()))
+                    .max()
+                    .unwrap_or(1);
+
+                for (i, rev_item) in fallback_slice.iter().enumerate() {
+                    let rev_num = rev_item.columns.get(2).cloned().unwrap_or_else(|| "-".to_string());
+                    let rev_parsed = rev_num.parse::<u64>().ok();
+                    let can_rollback = rev_parsed.is_some_and(|r| r < max_rev_num);
+                    let chart = rev_item.columns.get(3).cloned().unwrap_or_else(|| "-".to_string());
+                    let app_v = rev_item.columns.get(4).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| "-".to_string());
+                    let status = rev_item.columns.get(5).cloned().unwrap_or_else(|| rev_item.status_text.clone());
+                    let age = rev_item.created_at.map(format_age).unwrap_or_else(|| "-".to_string());
+                    let (_, _, st_color, _) = theme.severity_colors(rev_item.severity);
+                    let oa_rb = on_action.clone();
+                    let (c_rb, ns_rb, nm_rb) = (
+                        self.context.clone(),
+                        self.namespace.clone().unwrap_or_else(|| "default".to_string()),
+                        self.name.clone(),
+                    );
+
+                    tbl = tbl.child(
+                        div()
+                            .id(("helm-hist-row", i))
+                            .flex()
+                            .items_center()
+                            .h(px(36.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .hover(|s| s.bg(theme.bg_muted))
+                            .text_size(px(14.0))
+                            .child(div().w(px(96.0)).flex_shrink_0().pr(px(12.0)).text_color(theme.text_default).child(rev_num))
+                            .child(div().w(px(140.0)).flex_shrink_0().pr(px(12.0)).text_color(st_color).child(status))
+                            .child(div().w(px(240.0)).flex_shrink_0().pr(px(12.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(theme.text_default).child(chart))
+                            .child(div().w(px(140.0)).flex_shrink_0().pr(px(12.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(theme.text_default).child(app_v))
+                            .child(div().flex_1().min_w_0().text_color(theme.text_subtle).child(age))
+                            .child(
+                                div()
+                                    .w(px(90.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .when(can_rollback, |el| {
+                                        el.child(
+                                            btn_ghost(format!("helm-hist-rb-{i}"), theme)
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .text_size(px(12.0))
+                                                .on_click(cx.listener(move |_, _, w, cx| {
+                                                    oa_rb(
+                                                        DetailAction::HelmRollback {
+                                                            context: c_rb.clone(),
+                                                            namespace: ns_rb.clone(),
+                                                            name: nm_rb.clone(),
+                                                            revision: rev_parsed,
+                                                        },
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Rollback"),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                div()
+                    .id("helm-hist-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(div().w_full().p(px(16.0)).flex().flex_col().child(tbl))
+                    .into_any_element()
+            }
+            HelmSubTab::Notes => {
+                let inner = if info.notes.trim().is_empty() {
+                    div()
+                        .w_full()
+                        .p(px(16.0))
+                        .text_size(px(14.0))
+                        .text_color(theme.text_subtle)
+                        .child("This release does not have a NOTES.txt file.")
+                } else {
+                    div()
+                        .w_full()
+                        .p(px(16.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(1120.0))
+                                .p(px(14.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_card)
+                                .border_1()
+                                .border_color(theme.border_default)
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(13.5))
+                                .line_height(px(20.0))
+                                .text_color(theme.text_default)
+                                .child(info.notes),
+                        )
+                };
+                div()
+                    .id("helm-notes-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(inner)
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_overview(
@@ -2129,6 +3806,28 @@ impl ResourceDetailView {
                                 .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_muted).child(display_val)),
                         );
                     }
+                    let env_payload: String = data
+                        .iter()
+                        .map(|(k, v)| {
+                            let raw_b64 = v.as_str().unwrap_or("");
+                            let dec = BASE64
+                                .decode(raw_b64.trim())
+                                .ok()
+                                .and_then(|b| String::from_utf8(b).ok())
+                                .unwrap_or_else(|| raw_b64.to_string());
+                            if dec.contains([' ', '\t', '\n', '"', '\'', '#', '\\']) {
+                                let escaped = dec
+                                    .replace('\\', "\\\\")
+                                    .replace('"', "\\\"")
+                                    .replace('\n', "\\n");
+                                format!("{k}=\"{escaped}\"")
+                            } else {
+                                format!("{k}={dec}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let oa_copy_env = on_action.clone();
                     scroll = scroll.child(
                         div().w_full().flex_shrink_0().flex().flex_col().gap(px(10.0))
                             .child(
@@ -2136,20 +3835,47 @@ impl ResourceDetailView {
                                     .child(div().text_size(px(15.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_strong).child(format!("Data ({})", data.len())))
                                     .when(!all_keys.is_empty(), |el| {
                                         el.child(
-                                            btn_outline("sec-toggle-all", if all_revealed { "Hide All" } else { "Decode All" }, theme)
-                                                .h(px(26.0))
-                                                .px(px(8.0))
-                                                .text_size(px(12.0))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if all_revealed {
-                                                        this.revealed_secrets.clear();
-                                                    } else {
-                                                        for k in &keys_for_toggle {
-                                                            this.revealed_secrets.insert(k.clone());
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                })),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when(all_revealed, |r| {
+                                                    r.child(
+                                                        btn_ghost("sec-copy-env", theme)
+                                                            .h(px(26.0))
+                                                            .px(px(8.0))
+                                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(env_payload.clone()));
+                                                                oa_copy_env(
+                                                                    DetailAction::Toast {
+                                                                        title: "Copied all keys as .env".into(),
+                                                                        message: None,
+                                                                        is_error: false,
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }))
+                                                            .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted))
+                                                            .child("Copy .env"),
+                                                    )
+                                                })
+                                                .child(
+                                                    btn_outline("sec-toggle-all", if all_revealed { "Hide All" } else { "Reveal All" }, theme)
+                                                        .h(px(26.0))
+                                                        .px(px(8.0))
+                                                        .text_size(px(12.0))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if all_revealed {
+                                                                this.revealed_secrets.clear();
+                                                            } else {
+                                                                for k in &keys_for_toggle {
+                                                                    this.revealed_secrets.insert(k.clone());
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         )
                                     }),
                             )
@@ -2814,32 +4540,233 @@ impl ResourceDetailView {
                 }
             }
             "Application" if self.spec.group == "argoproj.io" => {
+                // 1:1 Aptakube ApplicationView (Project, Sync Status, Health, Destination, Source, External Links, Resources, History)
                 let project = raw.pointer("/spec/project").and_then(|v| v.as_str()).unwrap_or("default").to_string();
                 let sync_st = raw.pointer("/status/sync/status").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
                 let health_st = raw.pointer("/status/health/status").and_then(|v| v.as_str()).unwrap_or("Unknown").to_string();
                 let repo = raw.pointer("/spec/source/repoURL").or_else(|| raw.pointer("/spec/sources/0/repoURL")).and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let path = raw.pointer("/spec/source/path").or_else(|| raw.pointer("/spec/sources/0/path")).and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let rev = raw.pointer("/spec/source/targetRevision").or_else(|| raw.pointer("/spec/sources/0/targetRevision")).and_then(|v| v.as_str()).unwrap_or("HEAD").to_string();
+                let path = raw.pointer("/spec/source/path").or_else(|| raw.pointer("/spec/source/chart")).or_else(|| raw.pointer("/spec/sources/0/path")).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let rev = raw.pointer("/status/sync/revision").or_else(|| raw.pointer("/spec/source/targetRevision")).and_then(|v| v.as_str()).unwrap_or("HEAD").to_string();
+                let short_rev = if rev.len() > 10 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
+                    rev[..8].to_string()
+                } else {
+                    rev.clone()
+                };
                 let dest_ns = raw.pointer("/spec/destination/namespace").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let dest_srv = raw.pointer("/spec/destination/server").or_else(|| raw.pointer("/spec/destination/name")).and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let dest_srv = raw.pointer("/spec/destination/name").or_else(|| raw.pointer("/spec/destination/server")).and_then(|v| v.as_str()).unwrap_or("-").to_string();
                 let auto_sync = if raw.pointer("/spec/syncPolicy/automated").is_some() { "Enabled" } else { "Manual" };
-                scroll = scroll.child(
-                    div().w_full().flex_shrink_0().flex().flex_col().gap(px(16.0)).px(px(2.0))
-                        .child(
-                            div().flex().items_start().gap(px(16.0))
-                                .child(node_grid_field("Project", project, theme))
-                                .child(node_grid_field("Sync Status", sync_st, theme))
-                                .child(node_grid_field("Health Status", health_st, theme))
-                                .child(node_grid_field("Auto-Sync", auto_sync.to_string(), theme)),
-                        )
-                        .child(
-                            div().flex().items_start().gap(px(16.0))
-                                .child(node_grid_field("Revision", rev, theme))
-                                .child(node_grid_field("Path", path, theme))
-                                .child(node_grid_field("Destination", format!("{dest_srv} ({dest_ns})"), theme))
-                                .child(node_grid_field("Repository", repo, theme)),
-                        ),
-                );
+
+                let sync_color = match sync_st.as_str() {
+                    "Synced" => theme.success_text,
+                    "OutOfSync" => theme.warning_text,
+                    _ => theme.text_subtle,
+                };
+                let health_color = match health_st.as_str() {
+                    "Healthy" => theme.success_text,
+                    "Progressing" => theme.info_text,
+                    "Degraded" | "Missing" => theme.danger_text,
+                    "Suspended" => theme.warning_text,
+                    _ => theme.text_subtle,
+                };
+
+                let mut app_col = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.0))
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(16.0))
+                            .child(node_grid_field("Project", project, theme))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
+                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Sync Status"))
+                                    .child(div().text_size(px(14.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(sync_color).child(sync_st)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
+                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Health"))
+                                    .child(div().text_size(px(14.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(health_color).child(health_st)),
+                            )
+                            .child(node_grid_field("Auto-Sync", auto_sync.to_string(), theme)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(16.0))
+                            .child(node_grid_field("Destination", dest_ns, theme))
+                            .child(node_grid_field("Cluster", dest_srv, theme))
+                            .child(node_grid_field("Revision", short_rev, theme))
+                            .child(node_grid_field("Path / Chart", path, theme)),
+                    )
+                    .child(node_grid_field("Repository", repo, theme));
+
+                // External Links
+                if let Some(urls) = raw.pointer("/status/summary/externalURLs").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    let mut links = div().flex().flex_wrap().gap(px(6.0));
+                    for u in urls.iter().filter_map(|v| v.as_str()) {
+                        links = links.child(chip(u.to_string(), theme));
+                    }
+                    app_col = app_col.child(
+                        div().flex().flex_col().gap(px(6.0))
+                            .child(section_title("External Links", theme))
+                            .child(links),
+                    );
+                }
+
+                // Managed Resources table (clickable links straight to each K8s resource!)
+                if let Some(resources) = raw.pointer("/status/resources").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    let mut rtbl = div().flex().flex_col().w_full().min_w(px(760.0));
+                    rtbl = rtbl.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(34.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(13.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(170.0)).flex_shrink_0().pr(px(10.0)).child("Kind"))
+                            .child(div().flex_1().min_w(px(220.0)).pr(px(10.0)).child("Name"))
+                            .child(div().w(px(150.0)).flex_shrink_0().pr(px(10.0)).child("Namespace"))
+                            .child(div().w(px(100.0)).flex_shrink_0().pr(px(10.0)).child("Sync"))
+                            .child(div().w(px(110.0)).flex_shrink_0().child("Health")),
+                    );
+                    for (ri, r) in resources.iter().enumerate() {
+                        let r_group = r.get("group").and_then(|v| v.as_str()).unwrap_or("");
+                        let r_ver = r.get("version").and_then(|v| v.as_str()).unwrap_or("v1");
+                        let r_kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("-");
+                        let r_name = r.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+                        let r_ns = r.get("namespace").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+                        let r_sync = r.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                        let r_health = r.pointer("/health/status").and_then(|v| v.as_str()).unwrap_or("-");
+                        let api_ver = if r_group.is_empty() { r_ver.to_string() } else { format!("{r_group}/{r_ver}") };
+                        let target_spec = find_spec_by_kind(&api_ver, r_kind, &[]).unwrap_or_else(|| ResourceSpec {
+                            path: format!("{api_ver}/{r_kind}"),
+                            group: r_group.to_string(),
+                            version: r_ver.to_string(),
+                            kind: r_kind.to_string(),
+                            plural: format!("{}s", r_kind.to_lowercase()),
+                            title: r_kind.to_string(),
+                            namespaced: r_ns.is_some(),
+                            is_helm_virtual: false,
+                            shortcut: None,
+                        });
+                        let rs_col = match r_sync {
+                            "Synced" => theme.success_text,
+                            "OutOfSync" => theme.warning_text,
+                            _ => theme.text_subtle,
+                        };
+                        let rh_col = match r_health {
+                            "Healthy" => theme.success_text,
+                            "Progressing" => theme.info_text,
+                            "Degraded" | "Missing" => theme.danger_text,
+                            _ => theme.text_subtle,
+                        };
+                        let oa_r = on_action.clone();
+                        let ctx_r = self.context.clone();
+                        let ns_r = r_ns.clone();
+                        let nm_r = r_name.to_string();
+                        rtbl = rtbl.child(
+                            div()
+                                .id(("argo-res-row", ri))
+                                .flex()
+                                .items_center()
+                                .h(px(34.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .hover(|s| s.bg(theme.bg_hover))
+                                .text_size(px(13.5))
+                                .child(div().w(px(170.0)).flex_shrink_0().pr(px(10.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(theme.text_muted).child(r_kind.to_string()))
+                                .child(
+                                    div()
+                                        .id(("argo-res-lk", ri))
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .pr(px(10.0))
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.brand_400)
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_r(
+                                                DetailAction::OpenRelated {
+                                                    context: ctx_r.clone(),
+                                                    namespace: ns_r.clone(),
+                                                    name: nm_r.clone(),
+                                                    spec: target_spec.clone(),
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(r_name.to_string()),
+                                )
+                                .child(div().w(px(150.0)).flex_shrink_0().pr(px(10.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(theme.text_subtle).child(r_ns.unwrap_or_else(|| "-".into())))
+                                .child(div().w(px(100.0)).flex_shrink_0().pr(px(10.0)).text_color(rs_col).child(r_sync.to_string()))
+                                .child(div().w(px(110.0)).flex_shrink_0().text_color(rh_col).child(r_health.to_string())),
+                        );
+                    }
+                    app_col = app_col.child(
+                        div().flex().flex_col().gap(px(8.0))
+                            .child(section_title(&format!("Resources ({})", resources.len()), theme))
+                            .child(rtbl),
+                    );
+                }
+
+                // Deployment History
+                if let Some(hist) = raw.pointer("/status/history").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    let mut htbl = div().flex().flex_col().w_full().min_w(px(640.0));
+                    htbl = htbl.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(32.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(13.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(64.0)).flex_shrink_0().pr(px(8.0)).child("ID"))
+                            .child(div().w(px(140.0)).flex_shrink_0().pr(px(8.0)).child("Revision"))
+                            .child(div().w(px(190.0)).flex_shrink_0().pr(px(8.0)).child("Deployed At"))
+                            .child(div().flex_1().min_w_0().child("Source")),
+                    );
+                    for (hi, h) in hist.iter().rev().take(15).enumerate() {
+                        let id = h.get("id").and_then(|v| v.as_i64()).map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+                        let hrev = h.get("revision").and_then(|v| v.as_str()).unwrap_or("-");
+                        let hrev_short = if hrev.len() > 10 && hrev.chars().all(|c| c.is_ascii_hexdigit()) { &hrev[..8] } else { hrev };
+                        let dep_at = h.get("deployedAt").and_then(|v| v.as_str()).unwrap_or("-");
+                        let hsrc = h.pointer("/source/repoURL").and_then(|v| v.as_str()).unwrap_or("-");
+                        htbl = htbl.child(
+                            div()
+                                .id(("argo-hist-row", hi))
+                                .flex()
+                                .items_center()
+                                .h(px(32.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .text_size(px(13.0))
+                                .child(div().w(px(64.0)).flex_shrink_0().pr(px(8.0)).font_family(crate::theme::MONO_FONT).text_color(theme.text_muted).child(id))
+                                .child(div().w(px(140.0)).flex_shrink_0().pr(px(8.0)).font_family(crate::theme::MONO_FONT).text_color(theme.text_default).child(hrev_short.to_string()))
+                                .child(div().w(px(190.0)).flex_shrink_0().pr(px(8.0)).text_color(theme.text_subtle).child(dep_at.to_string()))
+                                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(theme.text_muted).child(hsrc.to_string())),
+                        );
+                    }
+                    app_col = app_col.child(
+                        div().flex().flex_col().gap(px(8.0))
+                            .child(section_title(&format!("History ({})", hist.len()), theme))
+                            .child(htbl),
+                    );
+                }
+
+                scroll = scroll.child(app_col);
             }
             "Kustomization" | "HelmRelease" | "GitRepository" | "HelmRepository"
                 if self.spec.group.ends_with(".fluxcd.io") =>
@@ -2863,25 +4790,94 @@ impl ResourceDetailView {
                 );
             }
             "Certificate" if self.spec.group == "cert-manager.io" => {
+                // 1:1 Aptakube CertificateView: clickable Secret & Issuer links, Domains pills, Lifecycle dates
                 let secret = raw.pointer("/spec/secretName").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let issuer = raw.pointer("/spec/issuerRef/name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let issuer_name = raw.pointer("/spec/issuerRef/name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let issuer_kind = raw.pointer("/spec/issuerRef/kind").and_then(|v| v.as_str()).unwrap_or("Issuer").to_string();
                 let not_before = raw.pointer("/status/notBefore").and_then(|v| v.as_str()).unwrap_or("-").to_string();
                 let not_after = raw.pointer("/status/notAfter").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let dns = raw
+                let renew_on = raw.pointer("/status/renewalTime").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let dns_list: Vec<String> = raw
                     .pointer("/spec/dnsNames")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_else(|| "-".to_string());
-                scroll = scroll.child(
-                    div().w_full().flex_shrink_0().flex().flex_col().gap(px(16.0)).px(px(2.0))
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+
+                let sec_cell = if secret != "-" {
+                    let oa_sec = on_action.clone();
+                    let (ctx_s, ns_s, nm_s) = (self.context.clone(), self.namespace.clone(), secret.clone());
+                    let sec_spec = find_spec_by_kind("v1", "Secret", &[]).unwrap();
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Secret"))
                         .child(
-                            div().flex().items_start().gap(px(16.0))
-                                .child(node_grid_field("Secret Name", secret, theme))
-                                .child(node_grid_field("Issuer", issuer, theme))
-                                .child(node_grid_field("Not Before", not_before, theme))
-                                .child(node_grid_field("Expires", not_after, theme)),
+                            div()
+                                .id("cert-sec-lk")
+                                .text_size(px(14.0))
+                                .text_color(theme.brand_400)
+                                .hover(|s| s.underline())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_sec(
+                                        DetailAction::OpenRelated {
+                                            context: ctx_s.clone(),
+                                            namespace: ns_s.clone(),
+                                            name: nm_s.clone(),
+                                            spec: sec_spec.clone(),
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                }))
+                                .child(secret),
                         )
-                        .child(node_grid_field("DNS Names", dns, theme)),
+                } else {
+                    node_grid_field("Secret", secret, theme)
+                };
+
+                scroll = scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(18.0))
+                        .px(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(16.0))
+                                .child(sec_cell)
+                                .child(node_grid_field("Issuer", format!("{issuer_kind}/{issuer_name}"), theme))
+                                .child(node_grid_field("Valid from", not_before, theme))
+                                .child(node_grid_field("Valid until", not_after, theme)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(16.0))
+                                .child(node_grid_field("Renews on", renew_on, theme))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Domains"))
+                                        .child(if dns_list.is_empty() {
+                                            div().text_size(px(14.0)).text_color(theme.text_subtle).child("-")
+                                        } else {
+                                            div().flex().flex_wrap().gap(px(5.0)).children(dns_list.into_iter().map(|d| chip(d, theme)))
+                                        }),
+                                ),
+                        ),
                 );
             }
             "ExternalSecret" if self.spec.group == "external-secrets.io" => {
@@ -2897,28 +4893,334 @@ impl ResourceDetailView {
                         .child(div().flex_1()),
                 );
             }
-            "Gateway" | "HTTPRoute" | "GRPCRoute" | "TLSRoute" | "TCPRoute"
+            "Gateway" if self.spec.group == "gateway.networking.k8s.io" => {
+                // 1:1 Aptakube GatewayView: Gateway Class, Addresses, Listeners table
+                let class_name = raw.pointer("/spec/gatewayClassName").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let addresses: Vec<String> = raw
+                    .pointer("/status/addresses")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| {
+                                let v = a.get("value").and_then(|x| x.as_str())?;
+                                let t = a.get("type").and_then(|x| x.as_str()).unwrap_or("IPAddress");
+                                Some(format!("{v} ({t})"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let listener_statuses: HashMap<String, i64> = raw
+                    .pointer("/status/listeners")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|ls| {
+                                let n = ls.get("name").and_then(|v| v.as_str())?.to_string();
+                                let cnt = ls.get("attachedRoutes").and_then(|v| v.as_i64()).unwrap_or(0);
+                                Some((n, cnt))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut gw_col = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(16.0))
+                            .child(node_grid_field("Gateway Class", class_name, theme))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Addresses"))
+                                    .child(if addresses.is_empty() {
+                                        div().text_size(px(14.0)).text_color(theme.text_subtle).child("-")
+                                    } else {
+                                        div().flex().flex_wrap().gap(px(6.0)).children(addresses.into_iter().map(|a| chip(a, theme)))
+                                    }),
+                            ),
+                    );
+
+                if let Some(listeners) = raw.pointer("/spec/listeners").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    let mut ltbl = div().flex().flex_col().w_full().min_w(px(640.0));
+                    ltbl = ltbl.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(34.0))
+                            .border_b_1()
+                            .border_color(theme.border_default)
+                            .text_size(px(13.0))
+                            .text_color(theme.text_subtle)
+                            .child(div().w(px(140.0)).flex_shrink_0().pr(px(10.0)).child("Name"))
+                            .child(div().w(px(100.0)).flex_shrink_0().pr(px(10.0)).child("Protocol"))
+                            .child(div().w(px(80.0)).flex_shrink_0().pr(px(10.0)).child("Port"))
+                            .child(div().flex_1().min_w(px(180.0)).pr(px(10.0)).child("Hostname"))
+                            .child(div().w(px(120.0)).flex_shrink_0().child("Attached Routes")),
+                    );
+                    for (li, l) in listeners.iter().enumerate() {
+                        let lname = l.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+                        let proto = l.get("protocol").and_then(|v| v.as_str()).unwrap_or("-");
+                        let port = l.get("port").and_then(|v| v.as_i64()).map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                        let host = l.get("hostname").and_then(|v| v.as_str()).unwrap_or("*");
+                        let routes = listener_statuses.get(lname).copied().unwrap_or(0);
+                        ltbl = ltbl.child(
+                            div()
+                                .id(("gw-ls-row", li))
+                                .flex()
+                                .items_center()
+                                .h(px(34.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .text_size(px(13.5))
+                                .child(div().w(px(140.0)).flex_shrink_0().pr(px(10.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_default).child(lname.to_string()))
+                                .child(div().w(px(100.0)).flex_shrink_0().pr(px(10.0)).text_color(theme.text_muted).child(proto.to_string()))
+                                .child(div().w(px(80.0)).flex_shrink_0().pr(px(10.0)).font_family(crate::theme::MONO_FONT).text_color(theme.text_default).child(port))
+                                .child(div().flex_1().min_w(px(180.0)).pr(px(10.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().font_family(crate::theme::MONO_FONT).text_color(theme.text_muted).child(host.to_string()))
+                                .child(div().w(px(120.0)).flex_shrink_0().text_color(theme.text_default).child(routes.to_string())),
+                        );
+                    }
+                    gw_col = gw_col.child(
+                        div().flex().flex_col().gap(px(8.0))
+                            .child(section_title(&format!("Listeners ({})", listeners.len()), theme))
+                            .child(ltbl),
+                    );
+                }
+
+                scroll = scroll.child(gw_col);
+            }
+            "HTTPRoute" | "GRPCRoute" | "TLSRoute" | "TCPRoute"
                 if self.spec.group == "gateway.networking.k8s.io" =>
             {
-                let class_name = raw.pointer("/spec/gatewayClassName").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-                let hosts = raw
+                // 1:1 Aptakube HTTPRouteView: Hostnames, clickable Parent Gateways, Rules -> Backend Service links
+                let hosts: Vec<String> = raw
                     .pointer("/spec/hostnames")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_else(|| "-".to_string());
-                let parents = raw
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let parent_refs = raw
                     .pointer("/spec/parentRefs")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|p| p.get("name").and_then(|v| v.as_str())).collect::<Vec<_>>().join(", "))
-                    .unwrap_or_else(|| "-".to_string());
-                scroll = scroll.child(
-                    div().w_full().flex_shrink_0().flex().items_start().gap(px(16.0)).px(px(2.0))
-                        .when(self.spec.kind == "Gateway", |el| el.child(node_grid_field("Gateway Class", class_name, theme)))
-                        .when(self.spec.kind != "Gateway", |el| {
-                            el.child(node_grid_field("Hostnames", hosts, theme))
-                                .child(node_grid_field("Parent Gateways", parents, theme))
-                        }),
-                );
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut parents_row = div().flex().flex_wrap().gap(px(8.0));
+                if parent_refs.is_empty() {
+                    parents_row = parents_row.child(div().text_size(px(14.0)).text_color(theme.text_subtle).child("-"));
+                } else {
+                    for (pi, p) in parent_refs.iter().enumerate() {
+                        let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                        let pns = p
+                            .get("namespace")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .or_else(|| self.namespace.clone());
+                        let oa_gw = on_action.clone();
+                        let ctx_gw = self.context.clone();
+                        let gw_spec = ResourceSpec {
+                            path: "gateway.networking.k8s.io/v1/Gateway".into(),
+                            group: "gateway.networking.k8s.io".into(),
+                            version: "v1".into(),
+                            kind: "Gateway".into(),
+                            plural: "gateways".into(),
+                            title: "Gateways".into(),
+                            namespaced: true,
+                            is_helm_virtual: false,
+                            shortcut: None,
+                        };
+                        let label = match &pns {
+                            Some(n) if self.namespace.as_deref() != Some(n.as_str()) => format!("{n}/{pname}"),
+                            _ => pname.clone(),
+                        };
+                        parents_row = parents_row.child(
+                            div()
+                                .id(("route-gw-lk", pi))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(theme.bg_card)
+                                .border_1()
+                                .border_color(theme.border_default)
+                                .text_size(px(13.0))
+                                .text_color(theme.brand_400)
+                                .hover(|s| s.underline())
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    oa_gw(
+                                        DetailAction::OpenRelated {
+                                            context: ctx_gw.clone(),
+                                            namespace: pns.clone(),
+                                            name: pname.clone(),
+                                            spec: gw_spec.clone(),
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                }))
+                                .child(label),
+                        );
+                    }
+                }
+
+                let mut route_col = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(20.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Hostnames"))
+                                    .child(if hosts.is_empty() {
+                                        div().text_size(px(14.0)).text_color(theme.text_subtle).child("*")
+                                    } else {
+                                        div().flex().flex_wrap().gap(px(6.0)).children(hosts.into_iter().map(|h| chip(h, theme)))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Gateways"))
+                                    .child(parents_row),
+                            ),
+                    );
+
+                if let Some(rules) = raw.pointer("/spec/rules").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+                    let svc_spec = find_spec_by_kind("v1", "Service", &[]).unwrap();
+                    let mut rules_col = div().flex().flex_col().gap(px(10.0)).w_full();
+                    for (ri, rule) in rules.iter().enumerate() {
+                        let matches_summary: Vec<String> = rule
+                            .get("matches")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|m| {
+                                        let ptype = m.pointer("/path/type").and_then(|v| v.as_str()).unwrap_or("PathPrefix");
+                                        let pval = m.pointer("/path/value").and_then(|v| v.as_str()).unwrap_or("/");
+                                        let method = m.get("method").and_then(|v| v.as_str());
+                                        match method {
+                                            Some(meth) => format!("{meth} {ptype} {pval}"),
+                                            None => format!("{ptype} {pval}"),
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| vec!["All traffic".to_string()]);
+
+                        let mut backends_row = div().flex().flex_wrap().gap(px(8.0));
+                        if let Some(brefs) = rule.get("backendRefs").and_then(|v| v.as_array()) {
+                            for (bi, br) in brefs.iter().enumerate() {
+                                let bname = br.get("name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                                let bns = br
+                                    .get("namespace")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .or_else(|| self.namespace.clone());
+                                let bport = br.get("port").and_then(|v| v.as_i64());
+                                let bweight = br.get("weight").and_then(|v| v.as_i64());
+                                let label = match (bport, bweight) {
+                                    (Some(p), Some(w)) => format!("{bname}:{p} (w={w})"),
+                                    (Some(p), None) => format!("{bname}:{p}"),
+                                    _ => bname.clone(),
+                                };
+                                let oa_b = on_action.clone();
+                                let ctx_b = self.context.clone();
+                                let sp_b = svc_spec.clone();
+                                backends_row = backends_row.child(
+                                    div()
+                                        .id(("route-be-lk", ri * 100 + bi))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.bg_default)
+                                        .border_1()
+                                        .border_color(theme.border_default)
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .text_size(px(12.5))
+                                        .text_color(theme.brand_400)
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_b(
+                                                DetailAction::OpenRelated {
+                                                    context: ctx_b.clone(),
+                                                    namespace: bns.clone(),
+                                                    name: bname.clone(),
+                                                    spec: sp_b.clone(),
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(label),
+                                );
+                            }
+                        }
+
+                        rules_col = rules_col.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(px(6.0))
+                                .bg(theme.bg_card)
+                                .border_1()
+                                .border_color(theme.border_card)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Matches:"))
+                                        .children(matches_summary.into_iter().map(|m| chip(m, theme))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Backends:"))
+                                        .child(backends_row),
+                                ),
+                        );
+                    }
+                    route_col = route_col.child(
+                        div().flex().flex_col().gap(px(8.0))
+                            .child(section_title(&format!("Rules ({})", rules.len()), theme))
+                            .child(rules_col),
+                    );
+                }
+
+                scroll = scroll.child(route_col);
             }
             _ => {
                 scroll = scroll.child(
@@ -5599,7 +7901,7 @@ impl ResourceDetailView {
             .child(scroll)
     }
 
-    /// Per-container detail sub-tab (when clicking a container tab like `coredns` in Pod Detail)
+    /// 1:1 Aptakube Container Detail sub-tab (`Gt` in `pod-DshuffMI.js`)
     fn render_container_detail(
         &mut self,
         container_name: &str,
@@ -5609,178 +7911,784 @@ impl ResourceDetailView {
     ) -> gpui::Stateful<gpui::Div> {
         let mut scroll = div()
             .w_full()
+            .max_w(px(1160.0))
             .px(px(16.0))
-            .py(px(14.0))
+            .py(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(18.0));
+            .gap(px(24.0));
 
-        let Some(ref raw) = self.raw else {
+        let Some(raw) = self.raw.clone() else {
             return div().id("det-container-scroll").size_full().overflow_y_scroll().child(scroll);
         };
-        let mut found_spec: Option<&Value> = None;
-        for ptr in ["/spec/containers", "/spec/initContainers"] {
+
+        let mut found_spec: Option<(&Value, &'static str)> = None;
+        for (ptr, kind_tag) in [
+            ("/spec/containers", "container"),
+            ("/spec/initContainers", "initContainer"),
+            ("/spec/ephemeralContainers", "ephemeralContainer"),
+        ] {
             if let Some(arr) = raw.pointer(ptr).and_then(|v| v.as_array()) {
                 if let Some(c) = arr.iter().find(|c| c.get("name").and_then(|v| v.as_str()) == Some(container_name)) {
-                    found_spec = Some(c);
+                    found_spec = Some((c, kind_tag));
                     break;
                 }
             }
         }
-        let Some(c) = found_spec else {
+        let Some((c, ctr_type)) = found_spec else {
             return div()
                 .id("det-container-scroll")
                 .size_full()
                 .overflow_y_scroll()
-                .child(scroll.child(div().text_size(px(12.5)).text_color(theme.text_subtle).child("Container not found.")));
+                .child(scroll.child(div().text_size(px(13.0)).text_color(theme.text_subtle).child("Container not found.")));
         };
 
-        let image = c.get("image").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-        let pull_policy = c.get("imagePullPolicy").and_then(|v| v.as_str()).unwrap_or("-").to_string();
-        let oa_sh = on_action.clone();
-        let (ctx_s, ns_s, pod_s, ctr_s) = (
-            self.context.clone(),
-            self.namespace.clone().unwrap_or_default(),
-            self.name.clone(),
-            container_name.to_string(),
-        );
+        // Match corresponding containerStatus
+        let status_ptr = match ctr_type {
+            "initContainer" => "/status/initContainerStatuses",
+            "ephemeralContainer" => "/status/ephemeralContainerStatuses",
+            _ => "/status/containerStatuses",
+        };
+        let cs = raw
+            .pointer(status_ptr)
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.iter().find(|s| s.get("name").and_then(|v| v.as_str()) == Some(container_name)));
 
-        scroll = scroll.child(
+        let ready = cs.and_then(|s| s.get("ready")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let started = cs.and_then(|s| s.get("started")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let restarts = cs.and_then(|s| s.get("restartCount")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let (state_text, state_sev) = if let Some(st) = cs.and_then(|s| s.get("state")) {
+            if st.get("running").is_some() {
+                ("Running".to_string(), StatusSeverity::Healthy)
+            } else if let Some(w) = st.get("waiting") {
+                let r = w.get("reason").and_then(|v| v.as_str()).unwrap_or("Waiting");
+                (r.to_string(), StatusSeverity::Warning)
+            } else if let Some(t) = st.get("terminated") {
+                let r = t.get("reason").and_then(|v| v.as_str()).unwrap_or("Terminated");
+                let sev = if r == "Completed" { StatusSeverity::Neutral } else { StatusSeverity::Error };
+                (r.to_string(), sev)
+            } else {
+                ("Pending".to_string(), StatusSeverity::Neutral)
+            }
+        } else {
+            ("Pending".to_string(), StatusSeverity::Neutral)
+        };
+        let (_, _, state_color, _) = theme.severity_colors(state_sev);
+
+        let image = cs
+            .and_then(|s| s.get("image"))
+            .and_then(|v| v.as_str())
+            .or_else(|| c.get("image").and_then(|v| v.as_str()))
+            .unwrap_or("-")
+            .to_string();
+
+        let cmd_str = {
+            let mut parts: Vec<&str> = Vec::new();
+            if let Some(arr) = c.get("command").and_then(|v| v.as_array()) {
+                parts.extend(arr.iter().filter_map(|v| v.as_str()));
+            }
+            if let Some(arr) = c.get("args").and_then(|v| v.as_array()) {
+                parts.extend(arr.iter().filter_map(|v| v.as_str()));
+            }
+            if parts.is_empty() { "-".to_string() } else { parts.join(" ") }
+        };
+
+        let last_term = cs.and_then(|s| s.pointer("/lastState/terminated"));
+        let last_restart_age = if restarts > 0 {
+            last_term
+                .and_then(|t| t.get("finishedAt"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| format_age(dt.with_timezone(&Utc)))
+                .unwrap_or_else(|| "-".to_string())
+        } else {
+            "-".to_string()
+        };
+        let restart_reason = if let Some(t) = last_term {
+            let r = t.get("reason").and_then(|v| v.as_str()).unwrap_or("-");
+            let mut out = r.to_string();
+            if let Some(ec) = t.get("exitCode").and_then(|v| v.as_i64()) {
+                if ec != 0 {
+                    out.push_str(&format!(" ({ec})"));
+                }
+            }
+            if let Some(sig) = t.get("signal").and_then(|v| v.as_i64()) {
+                out.push_str(&format!(" ({sig})"));
+            }
+            out
+        } else {
+            "-".to_string()
+        };
+
+        // ── 1. Top Metadata Grid (Aptakube `Gt` 4-column ZK.Container) ────────
+        let status_val = if ctr_type == "container" && state_text != "Completed" {
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap(px(12.0))
+                .text_size(px(14.0))
+                .child(div().text_color(state_color).child(state_text.clone()))
                 .child(
-                    div().flex().flex_wrap().gap(px(24.0))
-                        .child(meta_field("Image", image, true, theme))
-                        .child(meta_field("Image Pull Policy", pull_policy, false, theme)),
+                    div()
+                        .text_color(if started { theme.text_default } else { theme.danger_text })
+                        .child(if started { "Started" } else { "Not Started" }),
                 )
                 .child(
-                    btn_outline("ctr-tab-shell", "Open Shell", theme)
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .text_size(px(12.5))
-                        .on_click(cx.listener(move |_, _, w, cx| {
-                            oa_sh(
-                                DetailAction::OpenShell {
-                                    context: ctx_s.clone(),
-                                    namespace: ns_s.clone(),
-                                    pod: pod_s.clone(),
-                                    container: Some(ctr_s.clone()),
-                                },
-                                w,
-                                cx,
-                            );
-                        })),
+                    div()
+                        .text_color(if ready { theme.text_default } else { theme.warning_text })
+                        .child(if ready { "Ready" } else { "Not Ready" }),
+                )
+                .into_any_element()
+        } else {
+            div().text_size(px(14.0)).text_color(state_color).child(state_text.clone()).into_any_element()
+        };
+
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                // Row 1: Name (1) | Status (1) | Image (2)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(16.0))
+                        .child(node_grid_field("Name", container_name.to_string(), theme))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Status"))
+                                .child(status_val),
+                        )
+                        .child(
+                            div()
+                                .flex_grow(2.0)
+                                .flex_basis(gpui::relative(0.5))
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Image"))
+                                .child(div().text_size(px(14.0)).text_color(theme.text_default).child(image)),
+                        ),
+                )
+                // Row 2: Command (span 4)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Command"))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(if cmd_str == "-" { theme.text_subtle } else { theme.text_default })
+                                .child(cmd_str),
+                        ),
+                )
+                // Row 3: Restarts (1) | Last Restart (1) | Restart Reason (2)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(16.0))
+                        .child(node_grid_field("Restarts", restarts.to_string(), theme))
+                        .child(node_grid_field("Last Restart", last_restart_age, theme))
+                        .child(
+                            div()
+                                .flex_grow(2.0)
+                                .flex_basis(gpui::relative(0.5))
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Restart Reason"))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .text_color(if restart_reason == "-" { theme.text_subtle } else { theme.text_default })
+                                        .child(restart_reason),
+                                ),
+                        ),
                 ),
         );
 
-        // Ports
-        if let Some(ports) = c.get("ports").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
-            let mut row = div().flex().flex_wrap().gap(px(8.0));
+        // ── 2. Probes (Aptakube `gt`, shown when any probe is configured) ─────
+        let startup_probe = c.get("startupProbe");
+        let liveness_probe = c.get("livenessProbe");
+        let readiness_probe = c.get("readinessProbe");
+        let pod_ip = raw.pointer("/status/podIP").and_then(|v| v.as_str()).unwrap_or("");
+        let ports_arr = c.get("ports").and_then(|v| v.as_array());
+
+        if startup_probe.is_some() || liveness_probe.is_some() || readiness_probe.is_some() {
+            let resolve_port = |val: Option<&Value>| -> String {
+                match val {
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::String(name)) => {
+                        if let Some(arr) = ports_arr {
+                            for p in arr {
+                                if p.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
+                                    if let Some(cp) = p.get("containerPort").and_then(|v| v.as_u64()) {
+                                        return cp.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        name.clone()
+                    }
+                    _ => "-".to_string(),
+                }
+            };
+            let render_probe_col = |title: &'static str, probe: Option<&Value>, has_init_delay: bool| -> gpui::Div {
+                let mut col = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(title));
+                let Some(pr) = probe else {
+                    return col.child(div().text_size(px(14.0)).text_color(theme.text_subtle).child("-"));
+                };
+
+                let action_desc = if let Some(http) = pr.get("httpGet") {
+                    let scheme = http.get("scheme").and_then(|v| v.as_str()).unwrap_or("HTTP");
+                    let host = http.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(if pod_ip.is_empty() { "pod" } else { pod_ip });
+                    let port = resolve_port(http.get("port"));
+                    let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                    format!("GET {scheme}://{host}:{port}{path}")
+                } else if let Some(tcp) = pr.get("tcpSocket") {
+                    let host = tcp.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(if pod_ip.is_empty() { "pod" } else { pod_ip });
+                    let port = resolve_port(tcp.get("port"));
+                    format!("TCP on {host}:{port}")
+                } else if let Some(grpc) = pr.get("grpc") {
+                    let port = resolve_port(grpc.get("port"));
+                    let svc = grpc.get("service").and_then(|v| v.as_str()).unwrap_or("");
+                    if svc.is_empty() {
+                        format!("gRPC on port {port}")
+                    } else {
+                        format!("gRPC on port {port} with service {svc}")
+                    }
+                } else if let Some(exec) = pr.get("exec") {
+                    let cmd = exec
+                        .get("command")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    format!("Exec: {cmd}")
+                } else {
+                    "Configured".to_string()
+                };
+
+                let period = pr.get("periodSeconds").and_then(|v| v.as_u64()).unwrap_or(10);
+                let timeout = pr.get("timeoutSeconds").and_then(|v| v.as_u64()).unwrap_or(1);
+                let init_delay = pr.get("initialDelaySeconds").and_then(|v| v.as_u64());
+                let timing_desc = if !has_init_delay {
+                    format!("Every {period}s with {timeout}s timeout.")
+                } else {
+                    match init_delay {
+                        None => format!("Every {period}s with {timeout}s timeout."),
+                        Some(0) => format!("First probe at startup, then every {period}s with {timeout}s timeout."),
+                        Some(d) => format!("First probe {d}s after startup, then every {period}s with {timeout}s timeout."),
+                    }
+                };
+                let succ = pr.get("successThreshold").and_then(|v| v.as_u64()).unwrap_or(1);
+                let fail = pr.get("failureThreshold").and_then(|v| v.as_u64()).unwrap_or(3);
+                let thresh_desc = format!(
+                    "Status changes after {} {} or {} {}.",
+                    succ,
+                    if succ == 1 { "success" } else { "consecutive successes" },
+                    fail,
+                    if fail == 1 { "failure" } else { "consecutive failures" }
+                );
+
+                col = col.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(theme.bg_card)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .text_size(px(12.5))
+                        .child(div().text_color(theme.text_default).child(action_desc))
+                        .child(div().text_color(theme.text_subtle).child(timing_desc))
+                        .child(div().text_color(theme.text_subtle).child(thresh_desc)),
+                );
+                col
+            };
+
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_title("Probes", theme))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(14.0))
+                            .child(render_probe_col("Startup", startup_probe, false))
+                            .child(render_probe_col("Liveness", liveness_probe, true))
+                            .child(render_probe_col("Readiness", readiness_probe, true)),
+                    ),
+            );
+        }
+
+        // ── 3. Utilization (Aptakube `Ct`: CPU | Memory | Ephemeral Storage) ──
+        let cpu_req = c.pointer("/resources/requests/cpu").and_then(|v| v.as_str()).and_then(parse_cpu_millicores);
+        let cpu_lim = c.pointer("/resources/limits/cpu").and_then(|v| v.as_str()).and_then(parse_cpu_millicores);
+        let mem_req = c.pointer("/resources/requests/memory").and_then(|v| v.as_str()).and_then(parse_memory_bytes);
+        let mem_lim = c.pointer("/resources/limits/memory").and_then(|v| v.as_str()).and_then(parse_memory_bytes);
+        let eph_req = c.pointer("/resources/requests/ephemeral-storage").and_then(|v| v.as_str()).and_then(parse_memory_bytes);
+        let eph_lim = c.pointer("/resources/limits/ephemeral-storage").and_then(|v| v.as_str()).and_then(parse_memory_bytes);
+        let live_cpu = self.container_metrics.get(container_name).map(|m| m.0);
+        let live_mem = self.container_metrics.get(container_name).map(|m| m.1);
+
+        let eph_card = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon_svg("icons/hard-drive.svg", 13.5, theme.info_icon))
+                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Ephemeral Storage")),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(theme.bg_card)
+                    .border_1()
+                    .border_color(theme.border_default)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .text_size(px(12.0))
+                    .child(div().text_color(theme.text_subtle).child("Allocation"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(58.0)).text_right().text_color(theme.text_subtle).child("Requests:"))
+                            .child(div().text_color(theme.text_default).child(eph_req.map(format_bytes).unwrap_or_else(|| "-".to_string()))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().w(px(58.0)).text_right().text_color(theme.text_subtle).child("Limits:"))
+                            .child(div().text_color(theme.text_default).child(eph_lim.map(format_bytes).unwrap_or_else(|| "-".to_string()))),
+                    ),
+            );
+
+        scroll = scroll.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section_title("Utilization", theme))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(14.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(icon_svg("icons/cpu.svg", 13.5, theme.dataviz_cpu))
+                                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("CPU")),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_card)
+                                        .border_1()
+                                        .border_color(theme.border_default)
+                                        .child(render_container_usage_col(
+                                            "Usage",
+                                            "icons/cpu.svg",
+                                            live_cpu.map(format_cpu_parts),
+                                            live_cpu,
+                                            cpu_req,
+                                            cpu_lim,
+                                            cpu_req.map(format_cpu),
+                                            cpu_lim.map(format_cpu),
+                                            theme.dataviz_cpu,
+                                            theme,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(icon_svg("icons/hard-drive.svg", 13.5, theme.dataviz_memory))
+                                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child("Memory")),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.bg_card)
+                                        .border_1()
+                                        .border_color(theme.border_default)
+                                        .child(render_container_usage_col(
+                                            "Usage",
+                                            "icons/hard-drive.svg",
+                                            live_mem.map(format_bytes_parts),
+                                            live_mem.map(|v| v as f64),
+                                            mem_req.map(|v| v as f64),
+                                            mem_lim.map(|v| v as f64),
+                                            mem_req.map(format_bytes),
+                                            mem_lim.map(format_bytes),
+                                            theme.dataviz_memory,
+                                            theme,
+                                        )),
+                                ),
+                        )
+                        .child(eph_card),
+                ),
+        );
+
+        // ── 4. Ports (Aptakube `et`: bg-card grid with Port Forward plug icon) ─
+        if let Some(ports) = ports_arr.filter(|a| !a.is_empty()) {
+            let mut row = div().flex().flex_wrap().gap(px(12.0));
             for (pi, p) in ports.iter().enumerate() {
                 if let Some(cp) = p.get("containerPort").and_then(|v| v.as_u64()) {
-                    let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let pname = p.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("Port");
                     let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
-                    let label = if pname.is_empty() {
-                        format!("Forward :{cp}/{proto}")
-                    } else {
-                        format!("Forward {pname} (:{cp}/{proto})")
-                    };
                     let oa_pf = on_action.clone();
-                    let (ctx_p, ns_p, nm_p) = (self.context.clone(), self.namespace.clone().unwrap_or_default(), self.name.clone());
+                    let (ctx_p, ns_p, nm_p) = (
+                        self.context.clone(),
+                        self.namespace.clone().unwrap_or_default(),
+                        self.name.clone(),
+                    );
                     row = row.child(
-                        btn_outline(gpui::SharedString::from(format!("ctr-tab-pf-{pi}")), label, theme)
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .text_size(px(12.5))
-                            .on_click(cx.listener(move |_, _, w, cx| {
-                                oa_pf(
-                                    DetailAction::OpenPortForward {
-                                        context: ctx_p.clone(),
-                                        namespace: ns_p.clone(),
-                                        kind: "Pod".to_string(),
-                                        name: nm_p.clone(),
-                                        port: cp as u16,
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            })),
+                        div()
+                            .w(px(230.0))
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(theme.bg_card)
+                            .border_1()
+                            .border_color(theme.border_default)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(pname.to_string()))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_baseline()
+                                                    .child(div().text_size(px(14.0)).text_color(theme.text_default).child(cp.to_string()))
+                                                    .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(format!("/{proto}"))),
+                                            ),
+                                    )
+                                    .child(
+                                        btn_ghost(gpui::SharedString::from(format!("ctr-tab-pf-{pi}")), theme)
+                                            .size(px(26.0))
+                                            .p_0()
+                                            .on_click(cx.listener(move |_, _, w, cx| {
+                                                oa_pf(
+                                                    DetailAction::OpenPortForward {
+                                                        context: ctx_p.clone(),
+                                                        namespace: ns_p.clone(),
+                                                        kind: "Pod".to_string(),
+                                                        name: nm_p.clone(),
+                                                        port: cp as u16,
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon_svg("icons/plug.svg", 15.0, theme.icon_muted)),
+                                    ),
+                            ),
                     );
                 }
             }
             scroll = scroll.child(
-                div().flex().flex_col().gap(px(8.0))
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
                     .child(section_title("Ports", theme))
                     .child(row),
             );
         }
 
-        // Command & Args
-        let cmd = c.get("command").and_then(|v| v.as_array());
-        let args = c.get("args").and_then(|v| v.as_array());
-        if cmd.is_some() || args.is_some() {
-            let mut box_el = card_container(theme).p(px(12.0)).flex().flex_col().gap(px(8.0));
-            if let Some(arr) = cmd {
-                let s = arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
-                box_el = box_el.child(meta_field("Command", s, true, theme));
-            }
-            if let Some(arr) = args {
-                let s = arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ");
-                box_el = box_el.child(meta_field("Args", s, true, theme));
-            }
-            scroll = scroll.child(box_el);
-        }
-
-        // Environment Variables
-        if let Some(envs) = c.get("env").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
-            let mut env_card = card_container(theme).flex().flex_col().overflow_hidden().child(
-                div().px(px(12.0)).py(px(8.0)).border_b_1().border_color(theme.border_card)
-                    .child(section_title(&format!("Environment ({})", envs.len()), theme)),
-            );
+        // ── 5. Environment Variables (Aptakube `Bt` / `Mt`: sorted compact list with source badges) ─
+        let mut env_rows: Vec<(String, String, Option<&'static str>)> = Vec::new();
+        if let Some(envs) = c.get("env").and_then(|v| v.as_array()) {
             for e in envs {
-                let k = e.get("name").and_then(|v| v.as_str()).unwrap_or("-");
-                let val = if let Some(v) = e.get("value").and_then(|v| v.as_str()) {
-                    v.to_string()
+                let k = e.get("name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let (val, badge) = if let Some(v) = e.get("value").and_then(|v| v.as_str()) {
+                    (v.to_string(), None)
                 } else if let Some(fp) = e.pointer("/valueFrom/fieldRef/fieldPath").and_then(|v| v.as_str()) {
-                    format!("fieldRef: {fp}")
+                    (format!("fieldRef: {fp}"), Some("F"))
+                } else if let Some(rf) = e.pointer("/valueFrom/resourceFieldRef/resource").and_then(|v| v.as_str()) {
+                    (format!("resourceField: {rf}"), Some("R"))
                 } else if let Some(cm) = e.pointer("/valueFrom/configMapKeyRef/name").and_then(|v| v.as_str()) {
                     let ck = e.pointer("/valueFrom/configMapKeyRef/key").and_then(|v| v.as_str()).unwrap_or("");
-                    format!("configMap: {cm}/{ck}")
+                    (format!("ConfigMap: {cm}/{ck}"), Some("C"))
                 } else if let Some(sec) = e.pointer("/valueFrom/secretKeyRef/name").and_then(|v| v.as_str()) {
                     let sk = e.pointer("/valueFrom/secretKeyRef/key").and_then(|v| v.as_str()).unwrap_or("");
-                    format!("secret: {sec}/{sk}")
+                    (format!("Secret: {sec}/{sk}"), Some("S"))
                 } else {
-                    "-".to_string()
+                    ("-".to_string(), None)
                 };
-                env_card = env_card.child(
-                    div().flex().items_center().gap(px(12.0)).px(px(12.0)).py(px(6.0)).border_b_1().border_color(theme.border_subtle).font_family(crate::theme::MONO_FONT).text_size(px(11.5))
-                        .child(div().w(px(220.0)).flex_shrink_0().text_color(theme.brand_400).overflow_hidden().text_ellipsis().child(k.to_string()))
-                        .child(div().flex_1().min_w_0().text_color(theme.text_muted).overflow_hidden().text_ellipsis().child(val)),
+                env_rows.push((k, val, badge));
+            }
+        }
+        if let Some(env_from) = c.get("envFrom").and_then(|v| v.as_array()) {
+            for ef in env_from {
+                let prefix = ef.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(cm) = ef.pointer("/configMapRef/name").and_then(|v| v.as_str()) {
+                    env_rows.push((format!("{prefix}*"), format!("ConfigMap: {cm}"), Some("C")));
+                } else if let Some(sec) = ef.pointer("/secretRef/name").and_then(|v| v.as_str()) {
+                    env_rows.push((format!("{prefix}*"), format!("Secret: {sec}"), Some("S")));
+                }
+            }
+        }
+        if !env_rows.is_empty() {
+            env_rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut env_list = div().w_full().flex().flex_col().gap(px(4.0));
+            for (k, val, badge) in env_rows {
+                env_list = env_list.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.0))
+                        .font_family(crate::theme::MONO_FONT)
+                        .text_size(px(12.5))
+                        .child(if let Some(b) = badge {
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .mt(px(1.5))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .bg(theme.bg_strong)
+                                .border_1()
+                                .border_color(theme.border_default)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(crate::theme::UI_FONT)
+                                .text_size(px(9.5))
+                                .text_color(theme.text_muted)
+                                .child(b)
+                        } else {
+                            div().w(px(16.0)).flex_shrink_0()
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(theme.text_subtle)
+                                .child(format!("{k}:")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.text_default)
+                                .child(val),
+                        ),
                 );
             }
-            scroll = scroll.child(env_card);
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_title("Environment Variables", theme))
+                    .child(env_list),
+            );
         }
 
-        // Volume Mounts
+        // ── 6. Volume Mounts (Aptakube `Wt` / `Ht`: 3-column card grid resolving `/spec/volumes`) ─
         if let Some(mounts) = c.get("volumeMounts").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
-            let mut m_card = card_container(theme).flex().flex_col().overflow_hidden().child(
-                div().px(px(12.0)).py(px(8.0)).border_b_1().border_color(theme.border_card)
-                    .child(section_title(&format!("Volume Mounts ({})", mounts.len()), theme)),
-            );
-            for m in mounts {
-                let vn = m.get("name").and_then(|v| v.as_str()).unwrap_or("-");
-                let mp = m.get("mountPath").and_then(|v| v.as_str()).unwrap_or("-");
+            let volumes_arr = raw.pointer("/spec/volumes").and_then(|v| v.as_array());
+            let mut m_grid = div().w_full().flex().flex_wrap().gap(px(12.0));
+
+            for (mi, m) in mounts.iter().enumerate() {
+                let vn = m.get("name").and_then(|v| v.as_str()).unwrap_or("-").to_string();
+                let mp = m.get("mountPath").and_then(|v| v.as_str()).unwrap_or("-").to_string();
                 let ro = m.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
-                m_card = m_card.child(
-                    div().flex().items_center().gap(px(12.0)).px(px(12.0)).py(px(6.0)).border_b_1().border_color(theme.border_subtle).font_family(crate::theme::MONO_FONT).text_size(px(11.5))
-                        .child(div().w(px(200.0)).flex_shrink_0().text_color(theme.text_default).overflow_hidden().text_ellipsis().child(vn.to_string()))
-                        .child(div().flex_1().min_w_0().text_color(theme.text_muted).overflow_hidden().text_ellipsis().child(mp.to_string()))
-                        .when(ro, |el| el.child(chip("RO", theme))),
+
+                let vol_spec = volumes_arr.and_then(|arr| {
+                    arr.iter().find(|v| v.get("name").and_then(|x| x.as_str()) == Some(vn.as_str()))
+                });
+
+                let mut host_path_str: Option<String> = None;
+                let source_el = if let Some(vs) = vol_spec {
+                    if let Some(claim) = vs.pointer("/persistentVolumeClaim/claimName").and_then(|v| v.as_str()) {
+                        let oa_v = on_action.clone();
+                        let (cv, nsv, nmv) = (self.context.clone(), self.namespace.clone(), claim.to_string());
+                        let pvc_spec = find_spec_by_kind("v1", "PersistentVolumeClaim", &[]);
+                        div()
+                            .id(("ctr-vol-lk", mi))
+                            .text_size(px(12.0))
+                            .text_color(theme.brand_400)
+                            .hover(|s| s.underline())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                if let Some(sp) = pvc_spec.clone() {
+                                    oa_v(DetailAction::OpenRelated { context: cv.clone(), namespace: nsv.clone(), name: nmv.clone(), spec: sp }, w, cx);
+                                }
+                            }))
+                            .child(format!("PV Claim: {claim}"))
+                            .into_any_element()
+                    } else if let Some(sec) = vs.pointer("/secret/secretName").and_then(|v| v.as_str()) {
+                        let oa_v = on_action.clone();
+                        let (cv, nsv, nmv) = (self.context.clone(), self.namespace.clone(), sec.to_string());
+                        let sec_spec = find_spec_by_kind("v1", "Secret", &[]);
+                        div()
+                            .id(("ctr-vol-lk", mi))
+                            .text_size(px(12.0))
+                            .text_color(theme.brand_400)
+                            .hover(|s| s.underline())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                if let Some(sp) = sec_spec.clone() {
+                                    oa_v(DetailAction::OpenRelated { context: cv.clone(), namespace: nsv.clone(), name: nmv.clone(), spec: sp }, w, cx);
+                                }
+                            }))
+                            .child(format!("Secret: {sec}"))
+                            .into_any_element()
+                    } else if let Some(cm) = vs.pointer("/configMap/name").and_then(|v| v.as_str()) {
+                        let oa_v = on_action.clone();
+                        let (cv, nsv, nmv) = (self.context.clone(), self.namespace.clone(), cm.to_string());
+                        let cm_spec = find_spec_by_kind("v1", "ConfigMap", &[]);
+                        div()
+                            .id(("ctr-vol-lk", mi))
+                            .text_size(px(12.0))
+                            .text_color(theme.brand_400)
+                            .hover(|s| s.underline())
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                if let Some(sp) = cm_spec.clone() {
+                                    oa_v(DetailAction::OpenRelated { context: cv.clone(), namespace: nsv.clone(), name: nmv.clone(), spec: sp }, w, cx);
+                                }
+                            }))
+                            .child(format!("Config Map: {cm}"))
+                            .into_any_element()
+                    } else if let Some(hp) = vs.pointer("/hostPath/path").and_then(|v| v.as_str()) {
+                        host_path_str = Some(hp.to_string());
+                        div().text_size(px(12.0)).text_color(theme.text_subtle).child("(Host Path)").into_any_element()
+                    } else if vs.get("projected").is_some() {
+                        div().text_size(px(12.0)).text_color(theme.text_subtle).child("(Projected)").into_any_element()
+                    } else if vs.get("emptyDir").is_some() {
+                        div().text_size(px(12.0)).text_color(theme.text_subtle).child("(Empty Dir)").into_any_element()
+                    } else if vs.get("downwardAPI").is_some() {
+                        div().text_size(px(12.0)).text_color(theme.text_subtle).child("(Downward API)").into_any_element()
+                    } else if vs.get("csi").is_some() {
+                        div().text_size(px(12.0)).text_color(theme.text_subtle).child("(CSI)").into_any_element()
+                    } else {
+                        div().text_size(px(12.0)).text_color(theme.text_subtle).child("(Volume)").into_any_element()
+                    }
+                } else {
+                    div().text_size(px(12.0)).text_color(theme.text_subtle).child("(Unknown)").into_any_element()
+                };
+
+                let mount_display = match host_path_str {
+                    Some(hp) => format!("{mp}  →  {hp}"),
+                    None => mp,
+                };
+
+                m_grid = m_grid.child(
+                    div()
+                        .w(px(340.0))
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(theme.bg_card)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(vn))
+                        .child(source_el)
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .text_size(px(13.5))
+                                .text_color(theme.text_default)
+                                .child(mount_display),
+                        )
+                        .child(
+                            div()
+                                .mt(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.text_subtle)
+                                .child(if ro { "ReadOnly" } else { "ReadWrite" }),
+                        ),
                 );
             }
-            scroll = scroll.child(m_card);
+
+            scroll = scroll.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_title("Volume Mounts", theme))
+                    .child(m_grid),
+            );
         }
 
         div()
@@ -6933,15 +9841,31 @@ impl ResourceDetailView {
                     )
                     .child(
                         btn_ghost("log-copy-btn", theme)
-                            .size(px(26.0))
-                            .p_0()
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                let txt = vis_for_copy
+                            .h(px(26.0))
+                            .px(px(6.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let has_sel = !this.log_selected_rows.is_empty();
+                                let mut chosen_idxs: Vec<usize> = if has_sel {
+                                    let mut v: Vec<usize> = this
+                                        .log_selected_rows
+                                        .iter()
+                                        .copied()
+                                        .filter(|&i| i < vis_for_copy.len())
+                                        .collect();
+                                    v.sort_unstable();
+                                    v
+                                } else {
+                                    (0..vis_for_copy.len()).collect()
+                                };
+                                if chosen_idxs.is_empty() {
+                                    chosen_idxs = (0..vis_for_copy.len()).collect();
+                                }
+                                let txt = chosen_idxs
                                     .iter()
-                                    .filter_map(|e| match e {
+                                    .filter_map(|&i| match &vis_for_copy[i] {
                                         LogEntry::Log { timestamp, .. } => {
                                             let ts = format_log_timestamp(*timestamp, ts_mode_copy);
-                                            let body = e.display_text(fmt_copy);
+                                            let body = vis_for_copy[i].display_text(fmt_copy);
                                             if ts.is_empty() {
                                                 Some(body.to_string())
                                             } else {
@@ -6955,10 +9879,15 @@ impl ResourceDetailView {
                                     })
                                     .collect::<Vec<_>>()
                                     .join("\n");
+                                let n = chosen_idxs.len();
                                 cx.write_to_clipboard(ClipboardItem::new_string(txt));
                                 oa_copy_all(
                                     DetailAction::Toast {
-                                        title: format!("Copied {} log lines", vis_for_copy.len()),
+                                        title: if has_sel {
+                                            format!("Copied {n} selected {}", if n == 1 { "log line" } else { "log lines" })
+                                        } else {
+                                            format!("Copied {n} log lines")
+                                        },
                                         message: None,
                                         is_error: false,
                                     },
@@ -6966,7 +9895,15 @@ impl ResourceDetailView {
                                     cx,
                                 );
                             }))
-                            .child(icon_svg("icons/copy.svg", 13.0, theme.icon_muted)),
+                            .child(icon_svg("icons/copy.svg", 13.0, if !self.log_selected_rows.is_empty() { theme.brand_400 } else { theme.icon_muted }))
+                            .when(!self.log_selected_rows.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.brand_400)
+                                        .child(format!("{}", self.log_selected_rows.len())),
+                                )
+                            }),
                     )
                     .child(
                         btn_ghost("log-clear-btn", theme)
@@ -6975,6 +9912,9 @@ impl ResourceDetailView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.log_entries.clear();
                                 this.log_find_idx = 0;
+                                this.log_selected_rows.clear();
+                                this.log_sel_anchor = None;
+                                this.log_dragging_sel = false;
                                 cx.notify();
                             }))
                             .child(icon_svg("icons/trash.svg", 13.0, theme.icon_muted)),
@@ -7604,6 +10544,26 @@ impl ResourceDetailView {
         };
 
         // ── Log Viewport ──────────────────────────────────────────────────────
+        // Snapshot formatted visible lines for Cmd/Ctrl+C selection copy
+        self.log_visible_lines_cache = visible_entries
+            .iter()
+            .map(|e| match e {
+                LogEntry::Log { timestamp, .. } => {
+                    let ts = format_log_timestamp(*timestamp, self.log_timestamp_mode);
+                    let body = e.display_text(self.log_format);
+                    if ts.is_empty() {
+                        body.to_string()
+                    } else {
+                        format!("{ts} {body}")
+                    }
+                }
+                LogEntry::Mark { timestamp, .. } => {
+                    format!("--- {} ---", format_log_timestamp(Some(*timestamp), LogTimestampMode::Utc))
+                }
+                LogEntry::Notice { message, .. } => format!("[notice] {message}"),
+            })
+            .collect();
+
         let font_fam_arc: gpui::SharedString = log_font_family.into();
         let theme_copy = *theme;
         let ts_mode = self.log_timestamp_mode;
@@ -7612,10 +10572,12 @@ impl ResourceDetailView {
 
         let render_row = move |idx: usize,
                                entry: &LogEntry,
+                               is_selected: bool,
                                search: Option<&CompiledSearch>,
                                pod_prefix: &str,
                                pod_colors: &HashMap<String, usize>,
-                               ctr_colors: &HashMap<String, usize>|
+                               ctr_colors: &HashMap<String, usize>,
+                               cx: &mut Context<Self>|
               -> gpui::Stateful<gpui::Div> {
             match entry {
                 LogEntry::Mark { timestamp, .. } => {
@@ -7774,31 +10736,100 @@ impl ResourceDetailView {
                         .flex()
                         .items_start()
                         .gap(px(8.0))
-                        .px(px(10.0))
+                        .pl(px(8.0))
+                        .pr(px(10.0))
                         .py(px(1.5))
-                        .when(!line_wrap, |e| e.h(px(line_h)).items_center())
-                        .bg(if is_active_match {
-                            theme_copy.bg_selected
+                        .border_l_2()
+                        .border_color(if is_selected {
+                            theme_copy.brand_400
                         } else {
                             theme_copy.transparent()
                         })
-                        .hover(|s| s.bg(theme_copy.bg_hover))
+                        .when(!line_wrap, |e| e.h(px(line_h)).items_center())
+                        .bg(if is_selected {
+                            theme_copy.brand_600.opacity(0.38)
+                        } else if is_active_match {
+                            theme_copy.brand_600.opacity(0.22)
+                        } else {
+                            theme_copy.transparent()
+                        })
+                        .hover(|s| {
+                            if is_selected {
+                                s.bg(theme_copy.brand_600.opacity(0.45))
+                            } else {
+                                s.bg(theme_copy.bg_hover)
+                            }
+                        })
                         .font_family(font_fam_arc.clone())
                         .text_size(px(log_font_size))
                         .line_height(px(line_h))
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(row_text_copy.clone()));
-                            oa_r(
-                                DetailAction::Toast {
-                                    title: "Log line copied".into(),
-                                    message: None,
-                                    is_error: false,
-                                },
-                                window,
-                                cx,
-                            );
-                        })
+                        .cursor_text()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            if ev.click_count >= 2 {
+                                this.log_selected_rows.clear();
+                                this.log_selected_rows.insert(idx);
+                                this.log_sel_anchor = Some(idx);
+                                this.log_dragging_sel = false;
+                                cx.write_to_clipboard(ClipboardItem::new_string(row_text_copy.clone()));
+                                oa_r(
+                                    DetailAction::Toast {
+                                        title: "Log line copied".into(),
+                                        message: None,
+                                        is_error: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            if ev.modifiers.shift {
+                                let anchor = this.log_sel_anchor.unwrap_or(idx);
+                                let lo = anchor.min(idx);
+                                let hi = anchor.max(idx);
+                                this.log_selected_rows.clear();
+                                for i in lo..=hi {
+                                    this.log_selected_rows.insert(i);
+                                }
+                                this.log_dragging_sel = false;
+                            } else if crate::theme::is_primary_modifier(&ev.modifiers) {
+                                if !this.log_selected_rows.remove(&idx) {
+                                    this.log_selected_rows.insert(idx);
+                                }
+                                this.log_sel_anchor = Some(idx);
+                                this.log_dragging_sel = false;
+                            } else {
+                                this.log_selected_rows.clear();
+                                this.log_selected_rows.insert(idx);
+                                this.log_sel_anchor = Some(idx);
+                                this.log_dragging_sel = true;
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                            if !this.log_dragging_sel {
+                                return;
+                            }
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                this.log_dragging_sel = false;
+                                return;
+                            }
+                            let anchor = this.log_sel_anchor.unwrap_or(idx);
+                            let lo = anchor.min(idx);
+                            let hi = anchor.max(idx);
+                            let expected_len = hi - lo + 1;
+                            if this.log_selected_rows.len() != expected_len
+                                || !this.log_selected_rows.contains(&lo)
+                                || !this.log_selected_rows.contains(&hi)
+                            {
+                                this.log_selected_rows.clear();
+                                for i in lo..=hi {
+                                    this.log_selected_rows.insert(i);
+                                }
+                                cx.notify();
+                            }
+                        }))
                         .when(!ts_str.is_empty(), |el| {
                             el.child(
                                 div()
@@ -7969,6 +11000,7 @@ impl ResourceDetailView {
                 .max_w_full()
                 .min_w_0()
                 .overflow_scroll()
+                .restrict_scroll_to_axis()
                 .track_scroll(&self.log_wrap_scroll)
                 .on_scroll(cx.listener(move |_, ev: &gpui::ScrollEvent, window, cx| {
                     if ev.modifiers.shift {
@@ -7999,14 +11031,18 @@ impl ResourceDetailView {
                         .child(format!("Showing latest 800 of {total} lines (disable Wrap for full virtualized scroll)")),
                 );
             }
+            let selected_snapshot = self.log_selected_rows.clone();
             for (offset, entry) in visible_entries[start..].iter().enumerate() {
+                let row_idx = start + offset;
                 list = list.child(render_row(
-                    start + offset,
+                    row_idx,
                     entry,
+                    selected_snapshot.contains(&row_idx),
                     compiled_search.as_ref(),
                     &pod_prefix,
                     &pod_color_idx,
                     &ctr_color_idx,
+                    cx,
                 ));
             }
             list.into_any_element()
@@ -8018,25 +11054,33 @@ impl ResourceDetailView {
             let ctr_colors_arc = std::sync::Arc::new(ctr_color_idx);
             let hs_wheel = self.log_hscroll.clone();
 
-            let ulist = uniform_list("pod-logs-uniform", count, move |range, _window, _cx| {
-                let mut rows = Vec::with_capacity(range.len());
-                for idx in range {
-                    rows.push(render_row(
-                        idx,
-                        &entries_arc[idx],
-                        search_arc.as_ref().as_ref(),
-                        &prefix_arc,
-                        &pod_colors_arc,
-                        &ctr_colors_arc,
-                    ));
-                }
-                rows
-            })
+            let mut ulist = uniform_list(
+                "pod-logs-uniform",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    for idx in range {
+                        let is_sel = this.log_selected_rows.contains(&idx);
+                        rows.push(render_row(
+                            idx,
+                            &entries_arc[idx],
+                            is_sel,
+                            search_arc.as_ref().as_ref(),
+                            &prefix_arc,
+                            &pod_colors_arc,
+                            &ctr_colors_arc,
+                            cx,
+                        ));
+                    }
+                    rows
+                }),
+            )
             .flex_1()
             .min_h_0()
             .w_full()
             .bg(theme.bg_default)
             .track_scroll(&self.log_scroll);
+            ulist.style().restrict_scroll_to_axis = Some(true);
 
             div()
                 .id("pod-logs-hscroll")
@@ -8105,11 +11149,13 @@ impl ResourceDetailView {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.log_dragging_sel = false;
                 if this.log_hscroll_drag.take().is_some() {
                     cx.notify();
                 }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.log_dragging_sel = false;
                 if this.log_hscroll_drag.take().is_some() {
                     cx.notify();
                 }
@@ -8188,24 +11234,231 @@ impl ResourceDetailView {
             .when_some(popover_el, |el, pop| el.child(pop))
     }
 
-    fn render_files(&mut self, theme: &ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Aptakube-aligned Container File Browser: Pod/Container switcher, clickable breadcrumbs,
+    /// permissions/size/modified columns, virtualized syntax-highlighted preview, live Tail, and Download.
+    fn render_files(
+        &mut self,
+        theme: &ThemePalette,
+        on_action: impl Fn(DetailAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let cur_path = self.files_path.clone();
+        let pod_ctrs: Vec<(String, Vec<String>)> = self
+            .available_log_targets()
+            .into_iter()
+            .map(|(p, cs)| (p, cs.into_iter().map(|(n, _)| n).collect()))
+            .collect();
+        let active_target = self.resolve_files_target();
+        let target_label = match &active_target {
+            Some((p, Some(c))) => {
+                if self.spec.kind == "Pod" {
+                    c.clone()
+                } else {
+                    format!("{p} / {c}")
+                }
+            }
+            Some((p, None)) => p.clone(),
+            None => "No pod".to_string(),
+        };
+        let has_multiple_targets =
+            pod_ctrs.len() > 1 || pod_ctrs.first().is_some_and(|(_, cs)| cs.len() > 1);
+
+        // Pod / Container selector dropdown
+        let mut target_selector = div().relative().flex().items_center().flex_shrink_0().child(
+            div()
+                .id("files-target-btn")
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .bg(theme.bg_card)
+                .border_1()
+                .border_color(theme.border_default)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_default)
+                .when(has_multiple_targets, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.bg_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.files_pod_menu_open = !this.files_pod_menu_open;
+                            cx.notify();
+                        }))
+                })
+                .child(icon_svg("icons/layers.svg", 12.0, theme.brand_400))
+                .child(div().max_w(px(220.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(target_label))
+                .when(has_multiple_targets, |el| {
+                    el.child(icon_svg("icons/chevron-down.svg", 11.0, theme.icon_muted))
+                }),
+        );
+
+        if self.files_pod_menu_open && has_multiple_targets {
+            let mut pop_list = div().w_full().flex().flex_col().gap(px(1.0));
+            let mut opt_i = 0usize;
+            for (pn, ctrs) in &pod_ctrs {
+                let ctrs_to_show: Vec<Option<String>> = if ctrs.is_empty() {
+                    vec![None]
+                } else {
+                    ctrs.iter().cloned().map(Some).collect()
+                };
+                for c_opt in ctrs_to_show {
+                    let is_sel = active_target.as_ref().is_some_and(|(ap, ac)| ap == pn && ac == &c_opt);
+                    let pn_c = pn.clone();
+                    let c_c = c_opt.clone();
+                    let lbl = match &c_opt {
+                        Some(c) if self.spec.kind == "Pod" => c.clone(),
+                        Some(c) => format!("{pn} / {c}"),
+                        None => pn.clone(),
+                    };
+                    pop_list = pop_list.child(
+                        div()
+                            .id(("files-tgt-opt", opt_i))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(8.0))
+                            .py(px(5.5))
+                            .rounded(px(4.0))
+                            .bg(if is_sel { theme.bg_muted } else { theme.transparent() })
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .text_color(if is_sel { theme.text_default } else { theme.text_muted })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.files_selected_pod = Some(pn_c.clone());
+                                this.files_selected_container = c_c.clone();
+                                this.files_pod_menu_open = false;
+                                let p = this.files_path.clone();
+                                this.load_files(p, cx);
+                            }))
+                            .child(icon_svg("icons/layers.svg", 12.0, if is_sel { theme.brand_400 } else { theme.icon_muted }))
+                            .child(lbl),
+                    );
+                    opt_i += 1;
+                }
+            }
+            target_selector = target_selector.child(
+                deferred(
+                    div()
+                        .id("files-tgt-pop")
+                        .occlude()
+                        .absolute()
+                        .top(px(30.0))
+                        .left_0()
+                        .min_w(px(220.0))
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(theme.bg_default)
+                        .border_1()
+                        .border_color(theme.border_default)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(pop_list)
+                        .with_animation(
+                            "files-tgt-pop-in",
+                            Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                            |el, t| el.opacity(t).mt(px((1.0 - t) * -4.0)),
+                        ),
+                )
+                .with_priority(2),
+            );
+        }
+
+        // Clickable path breadcrumbs
+        let mut breadcrumbs = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .font_family(crate::theme::MONO_FONT)
+            .text_size(px(12.5))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("files-bc-root")
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .cursor_pointer()
+                    .text_color(if cur_path == "/" { theme.text_default } else { theme.text_subtle })
+                    .on_click(cx.listener(|this, _, _, cx| this.load_files("/".to_string(), cx)))
+                    .child("/"),
+            );
+        let segs: Vec<&str> = cur_path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut acc = String::new();
+        for (si, seg) in segs.iter().enumerate() {
+            acc.push('/');
+            acc.push_str(seg);
+            let target_p = acc.clone();
+            let is_last = si + 1 == segs.len();
+            if si > 0 {
+                breadcrumbs = breadcrumbs.child(div().text_color(theme.text_placeholder).child("/"));
+            }
+            breadcrumbs = breadcrumbs.child(
+                div()
+                    .id(("files-bc", si))
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(theme.bg_hover))
+                    .cursor_pointer()
+                    .text_color(if is_last { theme.text_default } else { theme.text_subtle })
+                    .on_click(cx.listener(move |this, _, _, cx| this.load_files(target_p.clone(), cx)))
+                    .child((*seg).to_string()),
+            );
+        }
+
+        let oa_copy_path = on_action.clone();
+        let copy_path_val = cur_path.clone();
         let toolbar = div()
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(10.0))
             .px(px(14.0))
             .py(px(8.0))
             .border_b_1()
             .border_color(theme.border_subtle)
             .flex_shrink_0()
             .child(
-                div().flex().items_center().gap(px(8.0))
-                    .child(icon_svg("icons/folder.svg", 14.0, theme.brand_400))
-                    .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_default).child(cur_path.clone())),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(target_selector)
+                    .child(breadcrumbs),
             )
             .child(
-                div().flex().gap(px(6.0))
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        btn_ghost("files-copy-path", theme)
+                            .h(px(26.0))
+                            .px(px(7.0))
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path_val.clone()));
+                                oa_copy_path(
+                                    DetailAction::Toast {
+                                        title: "Path copied".into(),
+                                        message: None,
+                                        is_error: false,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_svg("icons/copy.svg", 12.5, theme.icon_muted)),
+                    )
                     .when(cur_path != "/", |el| {
                         el.child(
                             btn_outline("files-up", "Up", theme)
@@ -8224,24 +11477,42 @@ impl ResourceDetailView {
                     })
                     .child(
                         btn_ghost("files-refresh", theme)
+                            .size(px(26.0))
+                            .p_0()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let p = this.files_path.clone();
                                 this.load_files(p, cx);
                             }))
-                            .child(icon_svg("icons/refresh.svg", 12.0, theme.icon_default)),
+                            .child(icon_svg("icons/refresh.svg", 13.0, theme.icon_default)),
                     ),
             );
 
-        let mut list_col = div()
-            .id("pod-files-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(10.0));
-
+        // File entries list (block outer overflow_y_scroll wrapping inner flex_col)
+        let mut rows_col = div().w_full().flex().flex_col().px(px(10.0)).py(px(6.0));
         if let Some(ref err) = self.files_error {
-            list_col = list_col.child(div().p(px(10.0)).text_size(px(12.0)).text_color(theme.danger_text).child(err.clone()));
+            rows_col = rows_col.child(
+                div()
+                    .p(px(10.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.danger_text)
+                    .child(err.clone()),
+            );
         } else {
+            rows_col = rows_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(px(12.0))
+                    .text_color(theme.text_subtle)
+                    .child(div().flex_1().min_w_0().child("Name"))
+                    .child(div().w(px(90.0)).flex_shrink_0().child("Mode"))
+                    .child(div().w(px(72.0)).flex_shrink_0().text_right().child("Size"))
+                    .child(div().w(px(110.0)).flex_shrink_0().text_right().child("Modified")),
+            );
             for (i, entry) in self.files_entries.iter().enumerate() {
                 let name = entry.name.clone();
                 let is_dir = entry.is_dir;
@@ -8259,17 +11530,18 @@ impl ResourceDetailView {
                 } else {
                     format!("{base}{name}")
                 };
+                let is_selected = self.files_preview_path.as_deref() == Some(full_path.as_str());
 
-                list_col = list_col.child(
+                rows_col = rows_col.child(
                     div()
                         .id(("file-entry", i))
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .h(px(32.0))
                         .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(5.0))
-                        .hover(|s| s.bg(theme.bg_hover))
+                        .rounded(px(4.0))
+                        .bg(if is_selected { theme.bg_selected } else { theme.transparent() })
+                        .hover(|s| if is_selected { s } else { s.bg(theme.bg_hover) })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_dir {
@@ -8279,40 +11551,350 @@ impl ResourceDetailView {
                             }
                         }))
                         .child(
-                            div().flex().items_center().gap(px(8.0))
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .overflow_hidden()
                                 .child(icon_svg(
                                     if entry.is_dir { "icons/folder.svg" } else { "icons/file-text.svg" },
-                                    13.0,
+                                    13.5,
                                     if entry.is_dir { theme.brand_400 } else { theme.icon_muted },
                                 ))
-                                .child(div().font_family(crate::theme::MONO_FONT).text_size(px(12.0)).text_color(theme.text_default).child(entry.name.clone())),
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::MONO_FONT)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.text_default)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(entry.name.clone()),
+                                ),
                         )
                         .child(
-                            div().flex().gap(px(14.0)).font_family(crate::theme::MONO_FONT).text_size(px(11.0)).text_color(theme.text_subtle)
-                                .child(entry.size.clone())
+                            div()
+                                .w(px(90.0))
+                                .flex_shrink_0()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(theme.text_placeholder)
+                                .child(entry.perms.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(theme.text_subtle)
+                                .child(entry.size.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family(crate::theme::MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(theme.text_subtle)
                                 .child(entry.modified.clone()),
                         ),
                 );
             }
         }
 
-        let preview = self.files_preview_content.clone().map(|content| {
+        let list_col = div()
+            .id("pod-files-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(rows_col);
+
+        // Preview pane (syntax-highlighted virtualized viewer + Download + Tail / Following new lines!)
+        let preview = self.files_preview_name.clone().map(|fname| {
+            let is_binary = self.files_preview_is_binary;
+            let is_tailing = self.files_tailing;
+            let oa_dl = on_action.clone();
+            let oa_cp = on_action.clone();
+            let dl_path = self.files_preview_path.clone().unwrap_or_default();
+            let dl_target = active_target.clone();
+            let dl_ctx = self.context.clone();
+            let dl_ns = self.namespace.clone().unwrap_or_else(|| "default".to_string());
+            let fname_dl = fname.clone();
+            let theme_c = *theme;
+            let line_count = self.files_preview_lines.len();
+            let line_num_col: gpui::Hsla = if theme.is_dark {
+                gpui::rgb(0x858585).into()
+            } else {
+                theme.text_placeholder
+            };
+
+            let preview_header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .h(px(36.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.bg_default)
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_strong)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(fname.clone()),
+                        )
+                        .when(is_tailing, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.success_text)
+                                    .child(
+                                        div()
+                                            .size(px(7.0))
+                                            .rounded_full()
+                                            .bg(theme.success_icon)
+                                            .with_animation(
+                                                "file-tail-pulse",
+                                                Animation::new(Duration::from_millis(1600))
+                                                    .repeat()
+                                                    .with_max_fps(12.0)
+                                                    .with_easing(pulsating_between(0.4, 1.0)),
+                                                |d, a| d.opacity(a),
+                                            ),
+                                    )
+                                    .child("Following new lines"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .when(!is_binary, |el| {
+                            el.child(
+                                btn_outline("file-tail-btn", if is_tailing { "Stop Tail" } else { "Tail" }, theme)
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .text_size(px(11.5))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.files_tailing {
+                                            this.stop_file_tail();
+                                            cx.notify();
+                                        } else {
+                                            this.start_file_tail(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                btn_ghost("file-copy-btn", theme)
+                                    .size(px(24.0))
+                                    .p_0()
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        let txt = this.files_preview_lines.join("\n");
+                                        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                        oa_cp(
+                                            DetailAction::Toast {
+                                                title: "File contents copied".into(),
+                                                message: None,
+                                                is_error: false,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon_svg("icons/copy.svg", 12.5, theme.icon_muted)),
+                            )
+                        })
+                        .child(
+                            btn_ghost("file-dl-btn", theme)
+                                .size(px(24.0))
+                                .p_0()
+                                .on_click(cx.listener(move |_, _, w, cx| {
+                                    if let Some((pod, ctr)) = dl_target.clone() {
+                                        let (ctx, ns, path, fnm) =
+                                            (dl_ctx.clone(), dl_ns.clone(), dl_path.clone(), fname_dl.clone());
+                                        let oa = oa_dl.clone();
+                                        let (tx, rx) = async_channel::bounded(1);
+                                        runtime::spawn(async move {
+                                            let _ = tx.send(download_pod_file(&ctx, &ns, &pod, ctr.as_deref(), &path).await).await;
+                                        });
+                                        oa(
+                                            DetailAction::Toast {
+                                                title: format!("Downloading {fnm}…"),
+                                                message: None,
+                                                is_error: false,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                        cx.spawn(async move |_, _cx| {
+                                            let _ = rx.recv().await;
+                                        })
+                                        .detach();
+                                    }
+                                }))
+                                .child(icon_svg("icons/download.svg", 13.0, theme.icon_default)),
+                        )
+                        .child(
+                            btn_ghost("file-close-btn", theme)
+                                .size(px(24.0))
+                                .p_0()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_file_tail();
+                                    this.files_preview_name = None;
+                                    this.files_preview_path = None;
+                                    this.files_preview_content = None;
+                                    this.files_preview_lines.clear();
+                                    this.files_preview_is_binary = false;
+                                    cx.notify();
+                                }))
+                                .child(icon_svg("icons/x.svg", 13.0, theme.icon_muted)),
+                        ),
+                );
+
+            let preview_body = if is_binary {
+                let dl_path2 = self.files_preview_path.clone().unwrap_or_default();
+                let dl_target2 = active_target.clone();
+                let dl_ctx2 = self.context.clone();
+                let dl_ns2 = self.namespace.clone().unwrap_or_else(|| "default".to_string());
+                let oa_dl2 = on_action.clone();
+                let fn_bin = fname.clone();
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .p(px(24.0))
+                    .child(icon_svg("icons/file-text.svg", 28.0, theme.icon_muted))
+                    .child(div().text_size(px(14.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(theme.text_default).child("No preview"))
+                    .child(div().text_size(px(12.5)).text_color(theme.text_subtle).child(format!("{fname} isn't text, so it can't be previewed.")))
+                    .child(
+                        btn_outline("file-bin-dl", "Download", theme)
+                            .h(px(28.0))
+                            .px(px(12.0))
+                            .text_size(px(12.5))
+                            .on_click(cx.listener(move |_, _, w, cx| {
+                                if let Some((pod, ctr)) = dl_target2.clone() {
+                                    let (ctx, ns, path, fnm) =
+                                        (dl_ctx2.clone(), dl_ns2.clone(), dl_path2.clone(), fn_bin.clone());
+                                    let oa = oa_dl2.clone();
+                                    runtime::spawn(async move {
+                                        let _ = download_pod_file(&ctx, &ns, &pod, ctr.as_deref(), &path).await;
+                                    });
+                                    oa(
+                                        DetailAction::Toast {
+                                            title: format!("Downloaded {fnm} to Downloads"),
+                                            message: None,
+                                            is_error: false,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            } else if line_count == 0 {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.text_subtle)
+                    .child(if is_tailing {
+                        "The file is empty. New lines show here as they're written."
+                    } else {
+                        "This file is empty."
+                    })
+                    .into_any_element()
+            } else {
+                let mut ulist = uniform_list(
+                    "file-preview-ulist",
+                    line_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                        let mut rows = Vec::with_capacity(range.len());
+                        for li in range {
+                            if let Some(line) = this.files_preview_lines.get(li) {
+                                rows.push(
+                                    div()
+                                        .id(("fp-ln", li))
+                                        .flex()
+                                        .items_center()
+                                        .h(px(20.0))
+                                        .px(px(8.0))
+                                        .gap(px(10.0))
+                                        .whitespace_nowrap()
+                                        .child(
+                                            div()
+                                                .w(px(38.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_color(line_num_col)
+                                                .child(format!("{}", li + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(crate::ui::yaml_highlight::highlight_yaml_line(line, &theme_c)),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                        rows
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .py(px(8.0))
+                .font_family(crate::theme::MONO_FONT)
+                .text_size(px(13.0))
+                .track_scroll(&self.files_preview_scroll);
+                ulist.style().restrict_scroll_to_axis = Some(true);
+                ulist.into_any_element()
+            };
+
             div()
                 .id("file-preview")
-                .w(px(420.0))
+                .w(px(500.0))
+                .max_w(gpui::relative(0.55))
+                .flex_shrink_0()
                 .border_l_1()
-                .border_color(theme.border_subtle)
-                .bg(theme.bg_subtle)
-                .p(px(12.0))
-                .overflow_y_scroll()
-                .font_family(crate::theme::MONO_FONT)
-                .text_size(px(11.5))
-                .text_color(theme.text_muted)
-                .child(
-                    div().pb(px(8.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.text_strong)
-                        .child(self.files_preview_name.clone().unwrap_or_default()),
-                )
-                .child(content)
+                .border_color(theme.border_default)
+                .bg(theme.bg_card)
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(preview_header)
+                .child(preview_body)
         });
 
         div()
@@ -8320,9 +11902,19 @@ impl ResourceDetailView {
             .flex_col()
             .size_full()
             .child(toolbar)
-            .child(div().flex().flex_1().min_h_0().child(list_col).when_some(preview, |el, p| el.child(p)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list_col)
+                    .when_some(preview, |el, p| el.child(p)),
+            )
     }
 
+    /// 1:1 Aptakube YamlView (`fa`): full-bleed Monaco-styled YAML editor with floating bottom-right edit bar,
+    /// Out-of-Sync detection, and Review Changes diff overlay.
     fn render_yaml(
         &mut self,
         theme: &ThemePalette,
@@ -8330,187 +11922,501 @@ impl ResourceDetailView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let oa_save = on_action.clone();
-        let oa_copy = on_action.clone();
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(14.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .flex_shrink_0()
-            .child(
-                div().flex().items_center().gap(px(8.0))
+        let change_count = self.yaml_change_count;
+        let has_changes = change_count > 0;
+        let can_apply = !self.spec.is_helm_virtual && has_changes && self.yaml_parse_err.is_none();
+        let is_out_of_sync = self.yaml_editing && self.yaml_server_latest.is_some();
+        let display_err = self.yaml_error.clone().or_else(|| self.yaml_parse_err.clone());
+        let p_key = crate::theme::PRIMARY_KEY_LABEL;
+        let changes_label = format!(
+            "{} {}",
+            change_count,
+            if change_count == 1 { "change" } else { "changes" }
+        );
+        let edit_seq = self.yaml_edit_seq;
+        let overlay = self.yaml_overlay;
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .bg(theme.bg_card)
+            .child(self.yaml_editor.clone());
+
+        // Floating bottom-left YAML error banner
+        if let Some(err) = display_err {
+            root = root.child(
+                div()
+                    .id("yaml-err-banner")
+                    .absolute()
+                    .bottom(px(12.0))
+                    .left(px(16.0))
+                    .max_w(px(460.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(theme.danger_bg_subtle)
+                    .border_1()
+                    .border_color(theme.danger_border_subtle)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon_svg("icons/alert-triangle.svg", 13.5, theme.danger_icon))
                     .child(
-                        btn_outline("yaml-mf", if self.show_managed_fields { "Hide managedFields" } else { "Show managedFields" }, theme)
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .text_size(px(12.5))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_managed_fields = !this.show_managed_fields;
-                                this.sync_yaml_editor(cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .text_color(theme.danger_text)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(err),
                     )
-                    .child(
-                        btn_ghost("yaml-copy", theme)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let txt = this.yaml_editor.read(cx).value();
-                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                                oa_copy(DetailAction::Toast { title: "YAML copied".into(), message: None, is_error: false }, window, cx);
-                            }))
-                            .child(icon_svg("icons/copy.svg", 12.0, theme.icon_default))
-                            .child("Copy"),
-                    ),
-            )
-            .child(
-                div().flex().items_center().gap(px(6.0))
-                    .when(!self.yaml_editing && !self.spec.is_helm_virtual, |el| {
+                    .when(self.yaml_error.is_some(), |el| {
                         el.child(
-                            btn_outline("yaml-edit", "Edit", theme)
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .text_size(px(12.5))
+                            btn_ghost("yaml-err-dismiss", theme)
+                                .size(px(20.0))
+                                .p_0()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.yaml_editing = true;
                                     this.yaml_error = None;
-                                    this.yaml_editor.update(cx, |e, cx| {
-                                        e.read_only = false;
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(self.yaml_editing, |el| {
-                        el.child(
-                            btn_ghost("yaml-cancel", theme)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.yaml_editing = false;
-                                    this.yaml_error = None;
-                                    this.yaml_editor.update(cx, |e, cx| {
-                                        e.read_only = true;
-                                        cx.notify();
-                                    });
-                                    this.sync_yaml_editor(cx);
                                     cx.notify();
                                 }))
-                                .child("Cancel"),
+                                .child(icon_svg("icons/x.svg", 11.0, theme.danger_icon)),
                         )
-                        .child(
-                            btn_primary("yaml-apply", "Save & Apply", theme)
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .text_size(px(12.5))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.yaml_error = None;
-                                    let yaml = this.yaml_editor.read(cx).value();
-                                    let pool = this.pool.clone();
-                                    let ctx = this.context.clone();
-                                    let oa = oa_save.clone();
-                                    let (tx, rx) = async_channel::bounded(1);
-                                    runtime::spawn(async move {
-                                        let _ = tx.send(apply_yaml(&pool, &ctx, &yaml).await).await;
-                                    });
-                                    let _ = window;
-                                    cx.spawn(async move |this, cx| {
-                                        if let Ok(res) = rx.recv().await {
-                                            let _ = this.update(cx, |this, cx| {
-                                                match res {
-                                                    Ok(_) => {
-                                                        this.yaml_editing = false;
-                                                        this.yaml_error = None;
-                                                        this.yaml_editor.update(cx, |e, _cx| e.read_only = true);
-                                                        this.refresh(cx);
-                                                    }
-                                                    Err(e) => {
-                                                        this.yaml_error = Some(format!("Apply failed: {e}"));
-                                                    }
-                                                }
-                                                cx.notify();
-                                            });
-                                        }
-                                    })
-                                    .detach();
-                                    oa(DetailAction::Toast { title: "Applying YAML…".into(), message: None, is_error: false }, window, cx);
-                                })),
+                    })
+                    .with_animation(
+                        "yaml-err-in",
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t).mb(px((1.0 - t) * -6.0)),
+                    ),
+            );
+        }
+
+        // Floating bottom-right Edit Action Bar (exact Aptakube `oa`: Out of Sync · N changes · Cancel · Apply)
+        if self.yaml_editing {
+            let apply_btn_style = if can_apply {
+                btn_primary("yaml-apply", "", theme)
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_yaml_changes(cx);
+                        oa_save(
+                            DetailAction::Toast {
+                                title: "Applying YAML…".into(),
+                                message: None,
+                                is_error: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child("Apply")
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_on_color.opacity(0.75))
+                            .child(format!("{p_key}S")),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("yaml-apply-disabled")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(theme.brand_600.opacity(0.42))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text_on_color.opacity(0.6))
+                    .child("Apply")
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_on_color.opacity(0.45))
+                            .child(format!("{p_key}S")),
+                    )
+                    .into_any_element()
+            };
+
+            let mut floating_bar = div()
+                .id("yaml-floating-bar")
+                .absolute()
+                .bottom(px(12.0))
+                .right(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .p(px(4.0))
+                .rounded(px(6.0))
+                .bg(theme.bg_default.opacity(0.96))
+                .border_1()
+                .border_color(theme.border_default)
+                .shadow_lg();
+
+            if is_out_of_sync {
+                floating_bar = floating_bar.child(
+                    div()
+                        .id("yaml-out-of-sync")
+                        .h(px(28.0))
+                        .px(px(9.0))
+                        .rounded(px(5.0))
+                        .bg(theme.warning_bg_subtle)
+                        .border_1()
+                        .border_color(theme.warning_border_subtle)
+                        .hover(|s| s.bg(theme.warning_bg.opacity(0.22)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .text_size(px(12.0))
+                        .text_color(theme.warning_text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.yaml_overlay = Some(YamlOverlay::OutOfSync);
+                            cx.notify();
+                        }))
+                        .child(icon_svg("icons/alert-triangle.svg", 13.0, theme.warning_icon))
+                        .child("Out of Sync"),
+                );
+            }
+
+            // Changes count / preview button
+            floating_bar = floating_bar.child(
+                div()
+                    .id("yaml-changes-btn")
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(if has_changes {
+                        theme.text_default
+                    } else {
+                        theme.text_disabled
+                    })
+                    .when(has_changes, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.yaml_overlay = Some(YamlOverlay::Changes);
+                                cx.notify();
+                            }))
+                    })
+                    .child(changes_label.clone())
+                    .when(has_changes, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_placeholder)
+                                .child(format!("{p_key}P")),
                         )
                     }),
             );
 
-        let yaml_err = self.yaml_error.clone();
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(toolbar)
-            .when_some(yaml_err, |el, err| {
-                el.child(
+            // Cancel button
+            floating_bar = floating_bar.child(
+                btn_outline("yaml-cancel", "", theme)
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_yaml_edit(cx);
+                    }))
+                    .child("Cancel")
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_placeholder)
+                            .child("Esc"),
+                    ),
+            );
+
+            // Apply button
+            floating_bar = floating_bar.child(apply_btn_style);
+
+            root = root.child(
+                floating_bar.with_animation(
+                    ("yaml-bar-in", edit_seq),
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t).mb(px((1.0 - t) * -8.0)),
+                ),
+            );
+        }
+
+        // Review Changes / Out-of-Sync Diff Overlay (matching Aptakube `ia` / `out-of-sync` modals)
+        if let Some(kind) = overlay {
+            let (title, subtitle, lines_to_show, is_oos) = match kind {
+                YamlOverlay::Changes => (
+                    "Review Changes".to_string(),
+                    changes_label.clone(),
+                    self.yaml_diff_lines.clone(),
+                    false,
+                ),
+                YamlOverlay::OutOfSync => {
+                    let srv = self.yaml_server_latest.as_deref().unwrap_or("");
+                    let (oos_diff, _) = compute_yaml_line_diff(&self.yaml_base, srv);
+                    (
+                        "Resource Out of Sync".to_string(),
+                        "This resource has been updated on the server, and your current edits are based on an older version.".to_string(),
+                        oos_diff,
+                        true,
+                    )
+                }
+            };
+
+            let mut diff_body = div()
+                .min_w_full()
+                .py(px(8.0))
+                .font_family(crate::theme::MONO_FONT)
+                .text_size(px(12.0))
+                .flex()
+                .flex_col();
+
+            for (idx, (tag, text)) in lines_to_show.iter().enumerate() {
+                let (row_bg, prefix, fg) = match tag {
+                    '+' => (theme.success_bg_subtle.opacity(0.8), "+", theme.success_text),
+                    '-' => (theme.danger_bg_subtle.opacity(0.8), "-", theme.danger_text),
+                    _ => (theme.transparent(), " ", theme.text_subtle),
+                };
+                diff_body = diff_body.child(
                     div()
-                        .mx(px(12.0))
-                        .mt(px(8.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(theme.danger_bg_subtle)
-                        .border_1()
-                        .border_color(theme.danger_border_subtle)
+                        .id(("yaml-diff-ln", idx))
+                        .flex()
+                        .items_center()
+                        .min_w_full()
+                        .h(px(19.0))
+                        .px(px(12.0))
+                        .bg(row_bg)
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .flex_shrink_0()
+                                .text_color(fg)
+                                .child(prefix),
+                        )
+                        .child(div().text_color(fg).child(text.clone())),
+                );
+            }
+
+            let oa_apply_overlay = on_action.clone();
+            let card = div()
+                .id("yaml-overlay-card")
+                .w(px(680.0))
+                .max_w(gpui::relative(0.9))
+                .max_h(gpui::relative(0.82))
+                .bg(theme.bg_default)
+                .border_1()
+                .border_color(theme.border_default)
+                .rounded(px(8.0))
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
-                        .child(div().text_size(px(12.0)).text_color(theme.danger_text).child(err))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .flex_shrink_0()
                         .child(
-                            btn_ghost("yaml-err-dismiss", theme)
-                                .px(px(4.0))
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_strong)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_subtle)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            btn_ghost("yaml-ov-close", theme)
+                                .size(px(26.0))
+                                .p_0()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.yaml_error = None;
+                                    this.yaml_overlay = None;
                                     cx.notify();
                                 }))
-                                .child(icon_svg("icons/x.svg", 12.0, theme.danger_icon)),
+                                .child(icon_svg("icons/x.svg", 14.0, theme.icon_muted)),
                         ),
                 )
-            })
-            .child(div().flex_1().min_h_0().p(px(12.0)).child(self.yaml_editor.clone()))
+                .child(
+                    div()
+                        .id("yaml-diff-scroll")
+                        .flex_1()
+                        .min_h(px(180.0))
+                        .max_h(px(420.0))
+                        .bg(theme.bg_card)
+                        .overflow_scroll()
+                        .child(diff_body),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_subtle)
+                                .child(if is_oos {
+                                    "If you choose to use the latest version, it will discard your current edits."
+                                } else {
+                                    "Changed lines shown against current resource state."
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    btn_outline("yaml-ov-cancel", if is_oos { "Keep Editing" } else { "Close" }, theme)
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .text_size(px(12.5))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.yaml_overlay = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(is_oos, |el| {
+                                    el.child(
+                                        btn_primary("yaml-ov-latest", "Use Latest", theme)
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .text_size(px(12.5))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(latest) = this.yaml_server_latest.take() {
+                                                    this.yaml_base = latest.clone();
+                                                    this.yaml_editor.update(cx, |ed, cx| ed.set_value(latest, cx));
+                                                    this.recompute_yaml_edit_state(cx);
+                                                }
+                                                this.yaml_overlay = None;
+                                                this.yaml_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(!is_oos && can_apply, |el| {
+                                    el.child(
+                                        btn_primary("yaml-ov-apply", "Apply", theme)
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .text_size(px(12.5))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.yaml_overlay = None;
+                                                this.apply_yaml_changes(cx);
+                                                oa_apply_overlay(
+                                                    DetailAction::Toast {
+                                                        title: "Applying YAML…".into(),
+                                                        message: None,
+                                                        is_error: false,
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .with_animation(
+                    "yaml-ov-card-in",
+                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
+                );
+
+            root = root.child(
+                div()
+                    .id("yaml-overlay-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.bg_overlay)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.yaml_overlay = None;
+                        cx.notify();
+                    }))
+                    .child(card)
+                    .with_animation(
+                        "yaml-ov-bg-in",
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |el, t| el.opacity(t),
+                    ),
+            );
+        }
+
+        root
     }
 
     fn render_events(&self, theme: &ThemePalette) -> impl IntoElement {
-        let mut scroll = div()
-            .id("det-events-scroll")
-            .size_full()
-            .overflow_scroll()
-            .px(px(16.0))
-            .py(px(12.0))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(8.0));
-
         if self.events.is_empty() {
-            return scroll.child(empty_state(
-                "icons/activity.svg",
-                "No events found",
-                "No Kubernetes events are recorded for this resource.",
-                theme,
-            ));
+            return div()
+                .id("det-events-scroll")
+                .size_full()
+                .overflow_scroll()
+                .child(
+                    div().w_full().p(px(16.0)).child(empty_state(
+                        "icons/activity.svg",
+                        "No events found",
+                        "No Kubernetes events are recorded for this resource.",
+                        theme,
+                    )),
+                );
         }
 
-        let mut table = div().flex().flex_col().flex_shrink_0().w_full().min_w(px(780.0));
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w_full()
+            .min_w(px(780.0))
+            .px(px(16.0))
+            .py(px(12.0));
         table = table.child(
             div()
                 .flex()
                 .items_center()
-                .h(px(32.0))
+                .h(px(36.0))
                 .border_b_1()
                 .border_color(theme.border_default)
-                .text_size(px(12.0))
+                .text_size(px(14.0))
                 .text_color(theme.text_subtle)
-                .child(div().w(px(86.0)).flex_shrink_0().pr(px(8.0)).child("Type"))
-                .child(div().w(px(150.0)).flex_shrink_0().pr(px(8.0)).child("Reason"))
-                .child(div().flex_1().min_w(px(360.0)).pr(px(8.0)).child("Message"))
-                .child(div().w(px(64.0)).flex_shrink_0().pr(px(8.0)).text_right().child("Count"))
-                .child(div().w(px(80.0)).flex_shrink_0().text_right().child("Last Seen")),
+                .child(div().w(px(90.0)).flex_shrink_0().pr(px(10.0)).child("Type"))
+                .child(div().w(px(165.0)).flex_shrink_0().pr(px(10.0)).child("Reason"))
+                .child(div().flex_1().min_w(px(360.0)).pr(px(10.0)).child("Message"))
+                .child(div().w(px(68.0)).flex_shrink_0().pr(px(10.0)).text_right().child("Count"))
+                .child(div().w(px(88.0)).flex_shrink_0().text_right().child("Last Seen")),
         );
         for (i, ev) in self.events.iter().enumerate() {
             let reason = ev.columns.get(2).cloned().unwrap_or_default();
@@ -8523,20 +12429,46 @@ impl ResourceDetailView {
                     .id(("det-ev", i))
                     .flex()
                     .items_start()
-                    .py(px(8.0))
+                    .py(px(9.0))
                     .border_b_1()
                     .border_color(theme.border_subtle)
                     .hover(|s| s.bg(theme.bg_hover))
-                    .text_size(px(12.5))
-                    .child(div().w(px(86.0)).flex_shrink_0().pr(px(8.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(t_color).child(ev.status_text.clone()))
-                    .child(div().w(px(150.0)).flex_shrink_0().pr(px(8.0)).text_color(theme.text_default).child(reason))
-                    .child(div().flex_1().min_w(px(360.0)).pr(px(8.0)).text_color(theme.text_muted).child(msg))
-                    .child(div().w(px(64.0)).flex_shrink_0().pr(px(8.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_subtle).child(count))
-                    .child(div().w(px(80.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(11.5)).text_color(theme.text_subtle).child(age)),
+                    .text_size(px(14.0))
+                    .child(div().w(px(90.0)).flex_shrink_0().pr(px(10.0)).font_weight(gpui::FontWeight::MEDIUM).text_color(t_color).child(ev.status_text.clone()))
+                    .child(div().w(px(165.0)).flex_shrink_0().pr(px(10.0)).text_color(theme.text_default).child(reason))
+                    .child(div().flex_1().min_w(px(360.0)).pr(px(10.0)).text_color(theme.text_muted).child(msg))
+                    .child(div().w(px(68.0)).flex_shrink_0().pr(px(10.0)).text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.5)).text_color(theme.text_subtle).child(count))
+                    .child(div().w(px(88.0)).flex_shrink_0().text_right().font_family(crate::theme::MONO_FONT).text_size(px(12.5)).text_color(theme.text_subtle).child(age)),
             );
         }
-        scroll = scroll.child(table);
-        scroll
+        div()
+            .id("det-events-scroll")
+            .size_full()
+            .overflow_scroll()
+            .child(table)
+    }
+}
+
+fn parse_saved_log_time_range(s: &str) -> LogTimeRange {
+    match s {
+        "all" => LogTimeRange::All,
+        "previous" => LogTimeRange::Previous,
+        "tail" | "" => LogTimeRange::Tail,
+        other => other
+            .strip_prefix("since:")
+            .and_then(|n| n.parse::<i64>().ok())
+            .filter(|&n| n > 0)
+            .map(LogTimeRange::Since)
+            .unwrap_or(LogTimeRange::Tail),
+    }
+}
+
+fn encode_log_time_range(r: LogTimeRange) -> String {
+    match r {
+        LogTimeRange::Tail => "tail".to_string(),
+        LogTimeRange::Since(s) => format!("since:{s}"),
+        LogTimeRange::All => "all".to_string(),
+        LogTimeRange::Previous => "previous".to_string(),
     }
 }
 
@@ -8558,19 +12490,6 @@ fn section_title(title: &str, theme: &ThemePalette) -> gpui::Div {
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme.text_default)
         .child(title.to_string())
-}
-
-fn meta_field(label: &str, value: String, mono: bool, theme: &ThemePalette) -> gpui::Div {
-    let mut v = div().text_size(px(14.0)).text_color(theme.text_default);
-    if mono {
-        v = v.font_family(crate::theme::MONO_FONT).text_size(px(13.0));
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(label.to_string()))
-        .child(v.child(value))
 }
 
 fn node_grid_field(label: &str, value: String, theme: &ThemePalette) -> gpui::Div {
@@ -9027,4 +12946,111 @@ fn render_container_usage_col(
                         .child(div().text_color(theme.text_default).child(lim_str.unwrap_or_else(|| "-".to_string()))),
                 ),
         )
+}
+
+/// Computes a unified-style line diff `(tag, line)` (`'-'`, `'+'`, `' '`) and logical change count
+/// between `old_yaml` and `new_yaml` for Aptakube's YAML Edit Bar & Review Changes overlay.
+fn compute_yaml_line_diff(old_yaml: &str, new_yaml: &str) -> (Vec<(char, String)>, usize) {
+    if old_yaml == new_yaml {
+        return (Vec::new(), 0);
+    }
+    let a: Vec<&str> = old_yaml.lines().collect();
+    let b: Vec<&str> = new_yaml.lines().collect();
+
+    // Trim common prefix and suffix for speed on large manifests
+    let mut prefix = 0;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (a.len() - prefix)
+        && suffix < (b.len() - prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+
+    let mut raw_ops: Vec<(char, String)> = Vec::new();
+    let ctx_before = prefix.saturating_sub(2);
+    for line in &a[ctx_before..prefix] {
+        raw_ops.push((' ', (*line).to_string()));
+    }
+
+    // Bounded DP LCS for the middle region (falls back to block diff if huge)
+    if a_mid.len() * b_mid.len() <= 200_000 {
+        let m = a_mid.len();
+        let n = b_mid.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if a_mid[i] == b_mid[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if a_mid[i] == b_mid[j] {
+                raw_ops.push((' ', a_mid[i].to_string()));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                raw_ops.push(('-', a_mid[i].to_string()));
+                i += 1;
+            } else {
+                raw_ops.push(('+', b_mid[j].to_string()));
+                j += 1;
+            }
+        }
+        while i < m {
+            raw_ops.push(('-', a_mid[i].to_string()));
+            i += 1;
+        }
+        while j < n {
+            raw_ops.push(('+', b_mid[j].to_string()));
+            j += 1;
+        }
+    } else {
+        for line in a_mid {
+            raw_ops.push(('-', (*line).to_string()));
+        }
+        for line in b_mid {
+            raw_ops.push(('+', (*line).to_string()));
+        }
+    }
+
+    let suffix_start = a.len() - suffix;
+    let ctx_after = (suffix_start + 2).min(a.len());
+    for line in &a[suffix_start..ctx_after] {
+        raw_ops.push((' ', (*line).to_string()));
+    }
+
+    // Count logical changes (adjacent -/+ pair counts as 1 edit, standalone + or - counts as 1)
+    let mut changes = 0usize;
+    let mut idx = 0;
+    while idx < raw_ops.len() {
+        let tag = raw_ops[idx].0;
+        if tag == ' ' {
+            idx += 1;
+            continue;
+        }
+        let mut dels = 0usize;
+        let mut adds = 0usize;
+        while idx < raw_ops.len() && raw_ops[idx].0 != ' ' {
+            if raw_ops[idx].0 == '-' {
+                dels += 1;
+            } else {
+                adds += 1;
+            }
+            idx += 1;
+        }
+        changes += dels.max(adds);
+    }
+
+    (raw_ops, changes)
 }

@@ -6,9 +6,10 @@ use crate::ui::components::{
     window_header_bar,
 };
 use crate::ui::text_input::{TextInput, TextInputEvent};
-use gpui::{Context, Entity, Focusable, MouseButton, Subscription, deferred, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Entity, Focusable, MouseButton, Subscription, deferred, div, ease_out_quint, prelude::*, px};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub enum HomeAction {
     OpenContexts(Vec<String>),
@@ -19,6 +20,7 @@ pub enum HomeAction {
     OpenShortcuts,
     SetViewMode(ViewMode),
     SetGridColumns(usize),
+    SetGroupsExpanded { workspaces: bool, contexts: bool },
     NewWorkspace(Vec<String>),
     EditWorkspace(Workspace),
     DuplicateWorkspace(Workspace),
@@ -47,7 +49,7 @@ pub struct HomeView {
 }
 
 impl HomeView {
-    pub fn new(theme: ThemePalette, cx: &mut Context<Self>) -> Self {
+    pub fn new(theme: ThemePalette, prefs: &Preferences, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| TextInput::new("Search by name, cluster or tag", theme, cx).with_text_size(14.0));
         let sub = cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| match event {
             TextInputEvent::Changed(val) => {
@@ -66,8 +68,8 @@ impl HomeView {
             search_query: String::new(),
             active_tag: None,
             selected_contexts: HashSet::new(),
-            workspaces_expanded: true,
-            contexts_expanded: true,
+            workspaces_expanded: prefs.home_workspaces_expanded,
+            contexts_expanded: prefs.home_contexts_expanded,
             view_menu_open: false,
             ctx_menu: None,
             _sub: sub,
@@ -525,10 +527,21 @@ impl HomeView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workspaces_expanded = !this.workspaces_expanded;
-                                    cx.notify();
-                                }))
+                                .on_click({
+                                    let oa_grp = on_action.clone();
+                                    cx.listener(move |this, _, w, cx| {
+                                        this.workspaces_expanded = !this.workspaces_expanded;
+                                        oa_grp(
+                                            HomeAction::SetGroupsExpanded {
+                                                workspaces: this.workspaces_expanded,
+                                                contexts: this.contexts_expanded,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })
+                                })
                                 .child(icon_svg(
                                     if self.workspaces_expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
                                     13.0,
@@ -666,10 +679,21 @@ impl HomeView {
                             .items_center()
                             .gap(px(6.0))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.contexts_expanded = !this.contexts_expanded;
-                                cx.notify();
-                            }))
+                            .on_click({
+                                let oa_grp = on_action.clone();
+                                cx.listener(move |this, _, w, cx| {
+                                    this.contexts_expanded = !this.contexts_expanded;
+                                    oa_grp(
+                                        HomeAction::SetGroupsExpanded {
+                                            workspaces: this.workspaces_expanded,
+                                            contexts: this.contexts_expanded,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })
+                            })
                             .child(icon_svg(
                                 if self.contexts_expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" },
                                 13.0,
@@ -1087,9 +1111,9 @@ impl HomeView {
                                 .items_center()
                                 .gap(px(10.0))
                                 .px(px(14.0))
-                                .py(px(8.0))
-                                .rounded(px(14.0))
-                                .bg(theme.bg_card)
+                                .py(px(10.0))
+                                .rounded(px(24.0))
+                                .bg(theme.bg_muted)
                                 .border_1()
                                 .border_color(theme.border_strong)
                                 .shadow_lg()
@@ -1135,6 +1159,11 @@ impl HomeView {
                                             oa_sel_open(HomeAction::OpenContexts(ctxs), window, cx);
                                         }),
                                     ),
+                                )
+                                .with_animation(
+                                    "home-sel-bar-in",
+                                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                                    |d, t| d.opacity(t).mb(px((1.0 - t) * -8.0)),
                                 ),
                         ),
                 )
