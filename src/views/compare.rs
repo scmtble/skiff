@@ -32,6 +32,7 @@ struct SideBySideRow {
 
 pub enum CompareAction {
     OpenDetail(CompareTarget),
+    PrefsChanged(crate::preferences::ComparePrefs),
 }
 
 pub struct CompareView {
@@ -57,6 +58,7 @@ impl CompareView {
         pool: ClusterPool,
         left: CompareTarget,
         right: CompareTarget,
+        prefs: crate::preferences::ComparePrefs,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
@@ -68,8 +70,8 @@ impl CompareView {
             right_raw: None,
             left_err: None,
             right_err: None,
-            include_metadata_status: false,
-            only_differences: false,
+            include_metadata_status: prefs.include_metadata_status,
+            only_differences: prefs.only_differences,
             decode_secrets: false,
             rows: Arc::new(Vec::new()),
             diff_count: 0,
@@ -162,7 +164,9 @@ impl CompareView {
     ) -> impl IntoElement {
         let both_secrets = self.left.spec.kind == "Secret" && self.right.spec.kind == "Secret";
         let oa_left = on_action.clone();
-        let oa_right = on_action;
+        let oa_right = on_action.clone();
+        let oa_meta = on_action.clone();
+        let oa_diff = on_action;
         let left_t = self.left.clone();
         let right_t = self.right.clone();
 
@@ -269,9 +273,17 @@ impl CompareView {
                                 "Include Metadata and Status",
                                 self.include_metadata_status,
                                 theme,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, w, cx| {
                                     this.include_metadata_status = !this.include_metadata_status;
                                     this.recompute_diff();
+                                    oa_meta(
+                                        CompareAction::PrefsChanged(crate::preferences::ComparePrefs {
+                                            include_metadata_status: this.include_metadata_status,
+                                            only_differences: this.only_differences,
+                                        }),
+                                        w,
+                                        cx,
+                                    );
                                     cx.notify();
                                 }),
                             ))
@@ -280,9 +292,17 @@ impl CompareView {
                                 "Only Differences",
                                 self.only_differences,
                                 theme,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(move |this, _, w, cx| {
                                     this.only_differences = !this.only_differences;
                                     this.recompute_diff();
+                                    oa_diff(
+                                        CompareAction::PrefsChanged(crate::preferences::ComparePrefs {
+                                            include_metadata_status: this.include_metadata_status,
+                                            only_differences: this.only_differences,
+                                        }),
+                                        w,
+                                        cx,
+                                    );
                                     cx.notify();
                                 }),
                             ))

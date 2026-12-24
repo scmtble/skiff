@@ -6,7 +6,7 @@ use crate::k8s::resources::{CrdSpec, ResourceSpec, find_spec_by_path};
 use crate::k8s::runtime;
 use crate::k8s::terminal::TerminalTarget;
 use crate::k8s::watcher::{fetch_crds, fetch_namespaces, fetch_resource_list};
-use crate::preferences::{Preferences, StartupBehaviour, Workspace};
+use crate::preferences::{Preferences, StartupBehaviour, TableSortPref, WindowBoundsState, Workspace};
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui::components::icon_svg;
 use crate::ui::text_input::{TextInputEvent, register_input_keybindings};
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 actions!(
     skiff_app,
     [
+        NewWindow,
         OpenCommandPalette,
         OpenCreateResource,
         DuplicateTab,
@@ -113,16 +114,19 @@ impl SkiffApp {
         let theme = ThemePalette::for_mode(prefs.theme, window.appearance());
         let (contexts, duplicate_contexts) = load_contexts_with_duplicates(prefs.kubeconfigs.as_deref());
         let pool = ClusterPool::new(&contexts);
-        let home_view = cx.new(|cx| HomeView::new(theme, cx));
-        let terminal_dock = cx.new(|cx| TerminalDock::new(theme, &prefs.terminal, cx));
+        let home_view = cx.new(|cx| HomeView::new(theme, &prefs, cx));
+        let terminal_dock = cx.new(|cx| TerminalDock::new(theme, &prefs.terminal, prefs.terminal_height, cx));
         let modal_state = ModalState::new(&prefs, theme, cx);
-        let sidebar = SidebarState::new(theme, cx);
+        let sidebar = SidebarState::new(theme, &prefs, cx);
 
         let subs = vec![
             cx.observe_window_appearance(window, |this, window, cx| {
                 if this.prefs.theme == ThemeMode::Auto {
                     this.refresh_theme(window, cx);
                 }
+            }),
+            cx.observe_window_bounds(window, |this, window, _cx| {
+                this.record_window_bounds(window);
             }),
             cx.subscribe_in(&modal_state.cmd_input, window, |this, _, ev: &TextInputEvent, window, cx| {
                 match ev {
@@ -466,10 +470,24 @@ impl SkiffApp {
         .detach();
     }
 
+    fn record_window_bounds(&mut self, window: &Window) {
+        if let Some(state) = capture_window_bounds(window) {
+            if self.prefs.window_state != Some(state) {
+                self.prefs.window_state = Some(state);
+                self.prefs.save();
+            }
+        }
+    }
+
     fn open_contexts(&mut self, contexts: Vec<String>, cx: &mut Context<Self>) {
         if contexts.is_empty() {
             return;
         }
+        let saved_ns = contexts
+            .first()
+            .and_then(|c| self.prefs.context_namespaces.get(c))
+            .cloned()
+            .unwrap_or_default();
         self.active_contexts = contexts.clone();
         self.prefs.last_contexts = contexts;
         self.prefs.save();
@@ -479,7 +497,7 @@ impl SkiffApp {
 
         let initial_path = self.prefs.initial_view.path().to_string();
         if let Some(content) = self.content_for_path(&initial_path) {
-            self.open_in_new_tab(content, Vec::new(), true, cx);
+            self.open_in_new_tab(content, saved_ns, true, cx);
         }
         self.load_metadata_for_active_contexts(cx);
         cx.notify();
@@ -575,15 +593,24 @@ impl SkiffApp {
                     .get(&sp.path)
                     .cloned()
                     .unwrap_or_default();
-                tab.list = Some(cx.new(|cx| ResourceListView::new(sp, pool, ctxs, nss, avail, saved_widths, theme, cx)));
+                let saved_sort = self.prefs.table_sorts.get(&sp.path).copied();
+                tab.list = Some(cx.new(|cx| ResourceListView::new(sp, pool, ctxs, nss, avail, saved_widths, saved_sort, theme, cx)));
             }
             TabContent::Detail { context, namespace, name, spec, initial_subtab } => {
                 let (c, ns, nm, sp, st) = (context.clone(), namespace.clone(), name.clone(), spec.clone(), *initial_subtab);
-                tab.detail = Some(cx.new(|cx| ResourceDetailView::new(pool, c, ns, nm, sp, st, theme, cx)));
+                let log_prefs = self.prefs.log_viewer.clone();
+                let labels_collapsed = self
+                    .prefs
+                    .detail_labels_collapsed
+                    .get(&sp.kind)
+                    .copied()
+                    .unwrap_or(false);
+                tab.detail = Some(cx.new(|cx| ResourceDetailView::new(pool, c, ns, nm, sp, st, &log_prefs, labels_collapsed, theme, cx)));
             }
             TabContent::Compare { left, right } => {
                 let (l, r) = (left.clone(), right.clone());
-                tab.compare = Some(cx.new(|cx| CompareView::new(pool, l, r, cx)));
+                let cmp_prefs = self.prefs.compare;
+                tab.compare = Some(cx.new(|cx| CompareView::new(pool, l, r, cmp_prefs, cx)));
             }
         }
     }
@@ -702,6 +729,16 @@ impl SkiffApp {
     }
 
     fn set_active_tab_namespaces(&mut self, namespaces: Vec<String>, cx: &mut Context<Self>) {
+        // Persist selected namespaces per active context (1:1 Aptakube `context.${ctx}.current-namespaces`)
+        for c in &self.active_contexts {
+            if namespaces.is_empty() {
+                self.prefs.context_namespaces.remove(c);
+            } else {
+                self.prefs.context_namespaces.insert(c.clone(), namespaces.clone());
+            }
+        }
+        self.prefs.save();
+
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             tab.namespaces = namespaces.clone();
             let ctxs = self.active_contexts.clone();
@@ -1005,6 +1042,11 @@ impl SkiffApp {
                 self.prefs.save();
                 cx.notify();
             }
+            HomeAction::SetGroupsExpanded { workspaces, contexts } => {
+                self.prefs.home_workspaces_expanded = workspaces;
+                self.prefs.home_contexts_expanded = contexts;
+                self.prefs.save();
+            }
             HomeAction::CycleTheme => {
                 self.prefs.theme = self.prefs.theme.cycle();
                 self.prefs.save();
@@ -1114,6 +1156,10 @@ impl SkiffApp {
                 if !self.sidebar.expanded_groups.remove(&grp) {
                     self.sidebar.expanded_groups.insert(grp);
                 }
+                let mut groups: Vec<String> = self.sidebar.expanded_groups.iter().cloned().collect();
+                groups.sort();
+                self.prefs.sidebar_expanded_groups = Some(groups);
+                self.prefs.save();
                 cx.notify();
             }
             SidebarAction::RefreshCrds => {
@@ -1961,6 +2007,10 @@ impl SkiffApp {
                                     }
                                     app.prefs.save();
                                 }
+                                ListAction::SortChanged { path, column, ascending } => {
+                                    app.prefs.table_sorts.insert(path, TableSortPref { column, ascending });
+                                    app.prefs.save();
+                                }
                             });
                         });
                     },
@@ -1982,6 +2032,10 @@ impl SkiffApp {
                                 CompareAction::OpenDetail(t) => {
                                     app.open_detail(t.context, t.namespace, t.name, t.spec, DetailSubTab::Overview, false, cx);
                                 }
+                                CompareAction::PrefsChanged(cmp_prefs) => {
+                                    app.prefs.compare = cmp_prefs;
+                                    app.prefs.save();
+                                }
                             });
                         });
                     },
@@ -1998,6 +2052,7 @@ impl SkiffApp {
                 view.render_view(
                     &log_prefs,
                     &theme,
+                    window,
                     move |action, window, cx| {
                         let weak = weak.clone();
                         window.defer(cx, move |window, cx| {
@@ -2097,6 +2152,30 @@ impl SkiffApp {
                                 }
                                 DetailAction::Toast { title, message, is_error } => {
                                     app.toast(if is_error { ToastKind::Error } else { ToastKind::Success }, title, message, cx);
+                                }
+                                DetailAction::SaveLogViewerState {
+                                    format,
+                                    timestamp,
+                                    line_wrap,
+                                    show_histogram,
+                                    search_mode,
+                                    regex,
+                                    case_sensitive,
+                                    time_range,
+                                } => {
+                                    app.prefs.log_viewer.format = format;
+                                    app.prefs.log_viewer.timestamp = timestamp;
+                                    app.prefs.log_viewer.line_wrap = line_wrap;
+                                    app.prefs.log_viewer.show_histogram = show_histogram;
+                                    app.prefs.log_viewer.search_mode = search_mode;
+                                    app.prefs.log_viewer.regex = regex;
+                                    app.prefs.log_viewer.case_sensitive = case_sensitive;
+                                    app.prefs.log_viewer.time_range = time_range;
+                                    app.prefs.save();
+                                }
+                                DetailAction::SaveLabelsCollapsed { kind, collapsed } => {
+                                    app.prefs.detail_labels_collapsed.insert(kind, collapsed);
+                                    app.prefs.save();
                                 }
                             });
                         });
@@ -2298,7 +2377,11 @@ impl Render for SkiffApp {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.sidebar.dragging_resize = false;
+                if this.sidebar.dragging_resize {
+                    this.sidebar.dragging_resize = false;
+                    this.prefs.sidebar_width = this.sidebar.width_px;
+                    this.prefs.save();
+                }
                 if let Some(tab) = this.tabs.get(this.active_tab_idx) {
                     if let Some(list) = &tab.list {
                         if list.read(cx).is_dragging_col() {
@@ -2306,13 +2389,22 @@ impl Render for SkiffApp {
                         }
                     }
                 }
+                let was_resizing_term = this.terminal_dock.read(cx).is_dragging_resize();
                 this.terminal_dock.update(cx, |d, cx| {
                     d.end_resize();
                     d.end_selection(cx);
                 });
+                if was_resizing_term {
+                    this.prefs.terminal_height = this.terminal_dock.read(cx).height_px();
+                    this.prefs.save();
+                }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.sidebar.dragging_resize = false;
+                if this.sidebar.dragging_resize {
+                    this.sidebar.dragging_resize = false;
+                    this.prefs.sidebar_width = this.sidebar.width_px;
+                    this.prefs.save();
+                }
                 if let Some(tab) = this.tabs.get(this.active_tab_idx) {
                     if let Some(list) = &tab.list {
                         if list.read(cx).is_dragging_col() {
@@ -2320,10 +2412,15 @@ impl Render for SkiffApp {
                         }
                     }
                 }
+                let was_resizing_term = this.terminal_dock.read(cx).is_dragging_resize();
                 this.terminal_dock.update(cx, |d, cx| {
                     d.end_resize();
                     d.end_selection(cx);
                 });
+                if was_resizing_term {
+                    this.prefs.terminal_height = this.terminal_dock.read(cx).height_px();
+                    this.prefs.save();
+                }
             }))
             .on_key_down(cx.listener(Self::handle_global_key))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
@@ -2442,14 +2539,156 @@ impl Render for SkiffApp {
     }
 }
 
+fn capture_window_bounds(window: &Window) -> Option<WindowBoundsState> {
+    let wb = window.window_bounds();
+    let (b, maximized) = match wb {
+        WindowBounds::Windowed(b) => (b, window.is_maximized()),
+        WindowBounds::Maximized(b) => (b, true),
+        WindowBounds::Fullscreen(b) => (b, false),
+    };
+    let w = f32::from(b.size.width);
+    let h = f32::from(b.size.height);
+    if w < 300.0 || h < 200.0 {
+        return None;
+    }
+    Some(WindowBoundsState {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        width: w,
+        height: h,
+        maximized,
+    })
+}
+
+fn restored_window_bounds(cx: &App) -> WindowBounds {
+    let default_bounds = || WindowBounds::Windowed(Bounds::centered(None, size(px(1400.0), px(880.0)), cx));
+    let Some(ws) = Preferences::load().window_state else {
+        return default_bounds();
+    };
+    if ws.width < 600.0 || ws.height < 420.0 {
+        return default_bounds();
+    }
+    let rect = Bounds {
+        origin: point(px(ws.x), px(ws.y)),
+        size: size(px(ws.width), px(ws.height)),
+    };
+    // Ensure saved window intersects at least one currently attached display (guards unplugged monitors)
+    let displays = cx.displays();
+    let visible_on_any = displays.is_empty()
+        || displays.iter().any(|d| {
+            let db = d.bounds();
+            let rx2 = ws.x + ws.width;
+            let ry2 = ws.y + ws.height;
+            let dx1 = f32::from(db.origin.x);
+            let dy1 = f32::from(db.origin.y);
+            let dx2 = dx1 + f32::from(db.size.width);
+            let dy2 = dy1 + f32::from(db.size.height);
+            rx2 > dx1 + 60.0 && ws.x < dx2 - 60.0 && ry2 > dy1 + 40.0 && ws.y < dy2 - 40.0
+        });
+    if !visible_on_any {
+        return default_bounds();
+    }
+    if ws.maximized {
+        WindowBounds::Maximized(rect)
+    } else {
+        WindowBounds::Windowed(rect)
+    }
+}
+
+fn open_main_window(cx: &mut App) {
+    let window_bounds = restored_window_bounds(cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(window_bounds),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Skiff".into()),
+                appears_transparent: cfg!(target_os = "macos"),
+                traffic_light_position: if cfg!(target_os = "macos") {
+                    Some(point(px(14.0), px(14.0)))
+                } else {
+                    None
+                },
+            }),
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
+            ..Default::default()
+        },
+        |window, cx| {
+            #[cfg(target_os = "macos")]
+            window.on_window_should_close(cx, |window, cx| {
+                if cx.windows().len() <= 1 && !window.is_fullscreen() {
+                    // Hide the last window to the Dock instead of tearing down NSWindow:
+                    // preserves active tabs/caches/terminals for instant restore and avoids
+                    // gpui 0.3's close_window -> windowDidResignKey race ("window not found").
+                    cx.hide();
+                    return false;
+                }
+                // For secondary (or fullscreen) windows: resign key while the window is still
+                // registered, then close via `remove_window()` (which clears the NSWindow delegate
+                // before closing) so no stale active-status callback logs "window not found".
+                let closing = window.window_handle();
+                if let Some(other) = cx
+                    .windows()
+                    .into_iter()
+                    .find(|w| w.window_id() != closing.window_id())
+                {
+                    let _ = other.update(cx, |_, w, _| w.activate_window());
+                }
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    let _ = closing.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                })
+                .detach();
+                false
+            });
+            cx.new(|cx| SkiffApp::new(window, cx))
+        },
+    )
+    .detach_and_log_err(cx);
+}
+
 pub fn run_app() {
-    application().with_assets(Assets).run(|cx: &mut App| {
+    let app = application().with_assets(Assets);
+    // On macOS, clicking the Dock icon or relaunching after closing all windows with `x`
+    // invokes applicationShouldHandleReopen; open a new window if none are visible.
+    app.on_reopen(|cx| {
+        if let Some(window) = cx.windows().first().copied() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        } else {
+            open_main_window(cx);
+        }
+        cx.activate(true);
+    });
+
+    app.run(|cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(crate::assets::embedded_fonts()) {
             tracing::warn!("Failed to load embedded fonts: {e:#}");
         }
         register_input_keybindings(cx);
+
+        // Global actions that must remain active even when all windows are closed
+        cx.on_action(|_: &NewWindow, cx| {
+            open_main_window(cx);
+            cx.activate(true);
+        });
+        cx.on_action(|_: &QuitApp, cx| {
+            cx.quit();
+        });
+
+        #[cfg(not(target_os = "macos"))]
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         #[cfg(target_os = "macos")]
         cx.bind_keys([
+            KeyBinding::new("cmd-n", NewWindow, None),
             KeyBinding::new("cmd-k", OpenCommandPalette, None),
             KeyBinding::new("cmd-shift-c", OpenCreateResource, None),
             KeyBinding::new("cmd-t", DuplicateTab, None),
@@ -2479,6 +2718,7 @@ pub fn run_app() {
         ]);
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([
+            KeyBinding::new("ctrl-n", NewWindow, None),
             KeyBinding::new("ctrl-k", OpenCommandPalette, None),
             KeyBinding::new("ctrl-shift-n", OpenCreateResource, None),
             KeyBinding::new("ctrl-t", DuplicateTab, None),
@@ -2511,6 +2751,8 @@ pub fn run_app() {
             Menu {
                 name: "Skiff".into(),
                 items: vec![
+                    MenuItem::action("New Window", NewWindow),
+                    MenuItem::separator(),
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::action("Check for Updates…", CheckForUpdatesAction),
                     MenuItem::action("Keyboard Shortcuts", OpenShortcuts),
@@ -2537,26 +2779,7 @@ pub fn run_app() {
             },
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Skiff".into()),
-                    appears_transparent: cfg!(target_os = "macos"),
-                    traffic_light_position: if cfg!(target_os = "macos") {
-                        Some(point(px(14.0), px(14.0)))
-                    } else {
-                        None
-                    },
-                }),
-                app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| SkiffApp::new(window, cx)),
-        )
-        .detach_and_log_err(cx);
-
+        open_main_window(cx);
         cx.activate(true);
     });
 }

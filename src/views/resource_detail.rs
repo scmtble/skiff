@@ -121,6 +121,20 @@ pub enum DetailAction {
         message: Option<String>,
         is_error: bool,
     },
+    SaveLogViewerState {
+        format: String,
+        timestamp: String,
+        line_wrap: bool,
+        show_histogram: bool,
+        search_mode: String,
+        regex: bool,
+        case_sensitive: bool,
+        time_range: String,
+    },
+    SaveLabelsCollapsed {
+        kind: String,
+        collapsed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +205,8 @@ pub struct ResourceDetailView {
     helm_resources_scroll: UniformListScrollHandle,
     helm_values_scroll: UniformListScrollHandle,
     labels_collapsed: bool,
+    last_emitted_labels_collapsed: bool,
+    last_emitted_log_state: (LogFormat, LogTimestampMode, bool, bool, LogSearchMode, bool, bool, LogTimeRange),
     show_all_labels: bool,
     show_all_annotations: bool,
     revealed_secrets: HashSet<String>,
@@ -287,6 +303,7 @@ impl Drop for ResourceDetailView {
 }
 
 impl ResourceDetailView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pool: ClusterPool,
         context: String,
@@ -294,6 +311,8 @@ impl ResourceDetailView {
         name: String,
         spec: ResourceSpec,
         initial_subtab: DetailSubTab,
+        saved_log_prefs: &crate::preferences::LogViewerPrefs,
+        saved_labels_collapsed: bool,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -364,6 +383,32 @@ impl ResourceDetailView {
             }
         });
 
+        let init_log_format = match saved_log_prefs.format.as_str() {
+            "raw" => LogFormat::Raw,
+            _ => LogFormat::Structured,
+        };
+        let init_log_ts = match saved_log_prefs.timestamp.as_str() {
+            "local" => LogTimestampMode::Local,
+            "off" | "hide" => LogTimestampMode::Off,
+            _ => LogTimestampMode::Utc,
+        };
+        let init_log_search_mode = match saved_log_prefs.search_mode.as_str() {
+            "filter" => LogSearchMode::Filter,
+            "inverse" | "exclude" => LogSearchMode::Inverse,
+            _ => LogSearchMode::Find,
+        };
+        let init_log_time_range = parse_saved_log_time_range(&saved_log_prefs.time_range);
+        let init_log_tuple = (
+            init_log_format,
+            init_log_ts,
+            saved_log_prefs.line_wrap,
+            saved_log_prefs.show_histogram,
+            init_log_search_mode,
+            saved_log_prefs.regex,
+            saved_log_prefs.case_sensitive,
+            init_log_time_range,
+        );
+
         let mut view = Self {
             context,
             namespace,
@@ -392,7 +437,9 @@ impl ResourceDetailView {
             helm_values_lines: Vec::new(),
             helm_resources_scroll: UniformListScrollHandle::new(),
             helm_values_scroll: UniformListScrollHandle::new(),
-            labels_collapsed: false,
+            labels_collapsed: saved_labels_collapsed,
+            last_emitted_labels_collapsed: saved_labels_collapsed,
+            last_emitted_log_state: init_log_tuple,
             show_all_labels: false,
             show_all_annotations: false,
             revealed_secrets: HashSet::new(),
@@ -410,16 +457,16 @@ impl ResourceDetailView {
             tab_transition_seq: 0,
             log_entries: Vec::new(),
             log_paused: false,
-            log_format: LogFormat::Structured,
-            log_timestamp_mode: LogTimestampMode::Utc,
-            log_line_wrap: false,
-            log_show_histogram: true,
-            log_search_mode: LogSearchMode::Find,
-            log_regex: false,
-            log_case_sensitive: false,
+            log_format: init_log_format,
+            log_timestamp_mode: init_log_ts,
+            log_line_wrap: saved_log_prefs.line_wrap,
+            log_show_histogram: saved_log_prefs.show_histogram,
+            log_search_mode: init_log_search_mode,
+            log_regex: saved_log_prefs.regex,
+            log_case_sensitive: saved_log_prefs.case_sensitive,
             log_find_idx: 0,
             log_enabled_levels: LogLevel::ALL.iter().copied().collect(),
-            log_time_range: LogTimeRange::Tail,
+            log_time_range: init_log_time_range,
             log_selected_pods: HashSet::new(),
             log_selected_containers: HashSet::new(),
             log_open_menu: None,
@@ -1640,9 +1687,75 @@ impl ResourceDetailView {
         &mut self,
         log_prefs: &crate::preferences::LogViewerPrefs,
         theme: &ThemePalette,
+        window: &mut gpui::Window,
         on_action: impl Fn(DetailAction, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // Persist Log Viewer toolbar toggles & Labels collapse state whenever changed
+        let cur_log_state = (
+            self.log_format,
+            self.log_timestamp_mode,
+            self.log_line_wrap,
+            self.log_show_histogram,
+            self.log_search_mode,
+            self.log_regex,
+            self.log_case_sensitive,
+            self.log_time_range,
+        );
+        if cur_log_state != self.last_emitted_log_state {
+            self.last_emitted_log_state = cur_log_state;
+            let oa = on_action.clone();
+            let format = match self.log_format {
+                LogFormat::Raw => "raw",
+                LogFormat::Structured => "structured",
+            }
+            .to_string();
+            let timestamp = match self.log_timestamp_mode {
+                LogTimestampMode::Local => "local",
+                LogTimestampMode::Off => "off",
+                LogTimestampMode::Utc => "utc",
+            }
+            .to_string();
+            let search_mode = match self.log_search_mode {
+                LogSearchMode::Filter => "filter",
+                LogSearchMode::Inverse => "inverse",
+                LogSearchMode::Find => "find",
+            }
+            .to_string();
+            let time_range = encode_log_time_range(self.log_time_range);
+            let (line_wrap, show_histogram, regex, case_sensitive) = (
+                self.log_line_wrap,
+                self.log_show_histogram,
+                self.log_regex,
+                self.log_case_sensitive,
+            );
+            window.defer(cx, move |w, cx| {
+                oa(
+                    DetailAction::SaveLogViewerState {
+                        format,
+                        timestamp,
+                        line_wrap,
+                        show_histogram,
+                        search_mode,
+                        regex,
+                        case_sensitive,
+                        time_range,
+                    },
+                    w,
+                    cx,
+                );
+            });
+        }
+        if self.labels_collapsed != self.last_emitted_labels_collapsed {
+            self.last_emitted_labels_collapsed = self.labels_collapsed;
+            let oa = on_action.clone();
+            let kind = self.spec.kind.clone();
+            let collapsed = self.labels_collapsed;
+            window.defer(cx, move |w, cx| {
+                oa(DetailAction::SaveLabelsCollapsed { kind, collapsed }, w, cx);
+            });
+        }
+
         let severity = self.item.as_ref().map(|i| i.severity).unwrap_or(StatusSeverity::Neutral);
         let age_str = self
             .item
@@ -12117,6 +12230,29 @@ impl ResourceDetailView {
             .size_full()
             .overflow_scroll()
             .child(table)
+    }
+}
+
+fn parse_saved_log_time_range(s: &str) -> LogTimeRange {
+    match s {
+        "all" => LogTimeRange::All,
+        "previous" => LogTimeRange::Previous,
+        "tail" | "" => LogTimeRange::Tail,
+        other => other
+            .strip_prefix("since:")
+            .and_then(|n| n.parse::<i64>().ok())
+            .filter(|&n| n > 0)
+            .map(LogTimeRange::Since)
+            .unwrap_or(LogTimeRange::Tail),
+    }
+}
+
+fn encode_log_time_range(r: LogTimeRange) -> String {
+    match r {
+        LogTimeRange::Tail => "tail".to_string(),
+        LogTimeRange::Since(s) => format!("since:{s}"),
+        LogTimeRange::All => "all".to_string(),
+        LogTimeRange::Previous => "previous".to_string(),
     }
 }
 

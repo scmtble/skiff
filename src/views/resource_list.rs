@@ -63,6 +63,11 @@ pub enum ListAction {
         path: String,
         widths: HashMap<String, f32>,
     },
+    SortChanged {
+        path: String,
+        column: usize,
+        ascending: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +108,7 @@ pub struct ResourceListView {
     col_widths: HashMap<String, f32>,
     dragging_col: Option<DraggingCol>,
     pending_col_widths_emit: Option<HashMap<String, f32>>,
+    pending_sort_emit: Option<(usize, bool)>,
     errors: HashMap<String, String>,
     abort_handles: Vec<AbortHandle>,
     scroll_handle: UniformListScrollHandle,
@@ -131,6 +137,7 @@ impl Focusable for ResourceListView {
 }
 
 impl ResourceListView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         spec: ResourceSpec,
         pool: ClusterPool,
@@ -138,6 +145,7 @@ impl ResourceListView {
         namespaces: Vec<String>,
         available_namespaces: Vec<String>,
         saved_col_widths: HashMap<String, f32>,
+        saved_sort: Option<crate::preferences::TableSortPref>,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -166,7 +174,13 @@ impl ResourceListView {
         });
 
         let init_cols = spec.columns();
-        let (default_sort_col, default_sort_asc) = if let Some(idx) = init_cols.iter().position(|c| c.title == "Name") {
+        let (default_sort_col, default_sort_asc) = if let Some(s) = saved_sort {
+            if s.column < init_cols.len() {
+                (s.column, s.ascending)
+            } else {
+                (0, true)
+            }
+        } else if let Some(idx) = init_cols.iter().position(|c| c.title == "Name") {
             (idx, true)
         } else if let Some(idx) = init_cols.iter().position(|c| c.title == "Last Seen") {
             (idx, false)
@@ -198,6 +212,7 @@ impl ResourceListView {
             col_widths: saved_col_widths,
             dragging_col: None,
             pending_col_widths_emit: None,
+            pending_sort_emit: None,
             errors: HashMap::new(),
             abort_handles: Vec::new(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -743,6 +758,13 @@ impl ResourceListView {
                 oa(ListAction::ColumnWidthsChanged { path, widths }, w, cx);
             });
         }
+        if let Some((column, ascending)) = self.pending_sort_emit.take() {
+            let oa = on_action.clone();
+            let path = self.spec.path.clone();
+            window.defer(cx, move |w, cx| {
+                oa(ListAction::SortChanged { path, column, ascending }, w, cx);
+            });
+        }
 
         // Auto-hide Namespace column when single namespace selected
         let hide_ns_col = self.spec.namespaced && self.namespaces.len() == 1;
@@ -1076,6 +1098,7 @@ impl ResourceListView {
                         this.sort_col = ci;
                         this.sort_asc = true;
                     }
+                    this.pending_sort_emit = Some((this.sort_col, this.sort_asc));
                     this.rebuild_filtered();
                     cx.notify();
                 }));

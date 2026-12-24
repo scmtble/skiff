@@ -43,6 +43,26 @@ pub struct LogViewerPrefs {
     pub font_size: f32,
     #[serde(default = "default_log_font_family")]
     pub font_family: String,
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    #[serde(default = "default_log_timestamp")]
+    pub timestamp: String,
+    #[serde(default)]
+    pub line_wrap: bool,
+    #[serde(default = "default_true")]
+    pub show_histogram: bool,
+    #[serde(default = "default_log_search_mode")]
+    pub search_mode: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default = "default_log_time_range")]
+    pub time_range: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_log_font_size() -> f32 {
@@ -51,6 +71,22 @@ fn default_log_font_size() -> f32 {
 
 fn default_log_font_family() -> String {
     crate::theme::MONO_FONT.to_string()
+}
+
+fn default_log_format() -> String {
+    "structured".to_string()
+}
+
+fn default_log_timestamp() -> String {
+    "utc".to_string()
+}
+
+fn default_log_search_mode() -> String {
+    "find".to_string()
+}
+
+fn default_log_time_range() -> String {
+    "tail".to_string()
 }
 
 impl LogViewerPrefs {
@@ -69,8 +105,41 @@ impl Default for LogViewerPrefs {
         Self {
             font_size: default_log_font_size(),
             font_family: default_log_font_family(),
+            format: default_log_format(),
+            timestamp: default_log_timestamp(),
+            line_wrap: false,
+            show_histogram: true,
+            search_mode: default_log_search_mode(),
+            regex: false,
+            case_sensitive: false,
+            time_range: default_log_time_range(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct WindowBoundsState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableSortPref {
+    pub column: usize,
+    pub ascending: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparePrefs {
+    #[serde(default)]
+    pub include_metadata_status: bool,
+    #[serde(default)]
+    pub only_differences: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +249,34 @@ pub struct Preferences {
     pub update_feed_url: Option<String>,
     #[serde(default)]
     pub column_widths: HashMap<String, HashMap<String, f32>>,
+    #[serde(default)]
+    pub table_sorts: HashMap<String, TableSortPref>,
+    #[serde(default)]
+    pub window_state: Option<WindowBoundsState>,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default)]
+    pub sidebar_expanded_groups: Option<Vec<String>>,
+    #[serde(default = "default_terminal_height")]
+    pub terminal_height: f32,
+    #[serde(default = "default_true")]
+    pub home_workspaces_expanded: bool,
+    #[serde(default = "default_true")]
+    pub home_contexts_expanded: bool,
+    #[serde(default)]
+    pub context_namespaces: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub compare: ComparePrefs,
+    #[serde(default)]
+    pub detail_labels_collapsed: HashMap<String, bool>,
+}
+
+fn default_sidebar_width() -> f32 {
+    192.0
+}
+
+fn default_terminal_height() -> f32 {
+    208.0
 }
 
 fn default_grid_columns() -> usize {
@@ -210,6 +307,16 @@ impl Default for Preferences {
             skipped_version: None,
             update_feed_url: None,
             column_widths: HashMap::new(),
+            table_sorts: HashMap::new(),
+            window_state: None,
+            sidebar_width: default_sidebar_width(),
+            sidebar_expanded_groups: None,
+            terminal_height: default_terminal_height(),
+            home_workspaces_expanded: true,
+            home_contexts_expanded: true,
+            context_namespaces: HashMap::new(),
+            compare: ComparePrefs::default(),
+            detail_labels_collapsed: HashMap::new(),
         }
     }
 }
@@ -357,5 +464,45 @@ impl Preferences {
         tags.sort();
         tags.dedup();
         tags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_preferences_backwards_compat_and_roundtrip() {
+        // Minimal legacy preferences.json must deserialize cleanly with defaults
+        let legacy = r#"{"theme":"dark","grid_columns":2}"#;
+        let mut p: Preferences = serde_json::from_str(legacy).unwrap();
+        assert_eq!(p.theme, ThemeMode::Dark);
+        assert_eq!(p.grid_columns, 2);
+        assert_eq!(p.sidebar_width, 192.0);
+        assert_eq!(p.terminal_height, 208.0);
+        assert!(p.log_viewer.show_histogram);
+        assert_eq!(p.log_viewer.format, "structured");
+
+        p.window_state = Some(WindowBoundsState {
+            x: 120.0,
+            y: 80.0,
+            width: 1440.0,
+            height: 900.0,
+            maximized: false,
+        });
+        p.context_namespaces
+            .insert("prod".into(), vec!["kube-system".into()]);
+        p.table_sorts.insert(
+            "v1/Pod".into(),
+            TableSortPref {
+                column: 2,
+                ascending: false,
+            },
+        );
+        let json = serde_json::to_string(&p).unwrap();
+        let p2: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(p2.window_state, p.window_state);
+        assert_eq!(p2.context_namespaces.get("prod"), Some(&vec!["kube-system".to_string()]));
+        assert_eq!(p2.table_sorts.get("v1/Pod"), Some(&TableSortPref { column: 2, ascending: false }));
     }
 }

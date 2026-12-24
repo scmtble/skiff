@@ -47,24 +47,32 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
-    pub fn new(theme: ThemePalette, cx: &mut Context<crate::views::app::SkiffApp>) -> Self {
-        let mut expanded_groups = HashSet::new();
-        expanded_groups.insert("Port Forwards".to_string());
-        expanded_groups.insert("Favorites".to_string());
-        expanded_groups.insert("Overview".to_string());
-        expanded_groups.insert("Cluster".to_string());
-        expanded_groups.insert("GitOps".to_string());
-        expanded_groups.insert("Workloads".to_string());
+    pub fn new(theme: ThemePalette, prefs: &Preferences, cx: &mut Context<crate::views::app::SkiffApp>) -> Self {
+        let expanded_groups: HashSet<String> = match &prefs.sidebar_expanded_groups {
+            Some(saved) => saved.iter().cloned().collect(),
+            None => [
+                "Port Forwards",
+                "Favorites",
+                "Overview",
+                "Cluster",
+                "GitOps",
+                "Workloads",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        };
+        let width_px = prefs.sidebar_width.clamp(176.0, 380.0);
         let crd_filter_input = cx.new(|cx| {
             let mut input = TextInput::new("Filter CRDs...", theme, cx);
             input.text_size_px = 12.0;
             input
         });
         Self {
-            width_px: 192.0,
+            width_px,
             dragging_resize: false,
             drag_start_x: 0.0,
-            drag_start_w: 192.0,
+            drag_start_w: width_px,
             expanded_groups,
             context_dropdown_open: false,
             crd_filter_input,

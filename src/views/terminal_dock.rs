@@ -54,7 +54,7 @@ pub struct TerminalDock {
 impl EventEmitter<TerminalDockEvent> for TerminalDock {}
 
 impl TerminalDock {
-    pub fn new(theme: ThemePalette, prefs: &TerminalPrefs, cx: &mut Context<Self>) -> Self {
+    pub fn new(theme: ThemePalette, prefs: &TerminalPrefs, saved_height_px: f32, cx: &mut Context<Self>) -> Self {
         let (wake_tx, wake_rx): (async_channel::Sender<()>, Receiver<()>) = async_channel::unbounded();
         let wake_task = cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
@@ -66,18 +66,19 @@ impl TerminalDock {
                 }
             }
         });
+        let init_h = saved_height_px.clamp(120.0, 640.0);
 
         Self {
             focus_handle: cx.focus_handle(),
             sessions: Vec::new(),
             active_idx: 0,
             expanded: false,
-            height_px: 208.0,
+            height_px: init_h,
             last_cols: 110,
             last_rows: 12,
             dragging_resize: false,
             drag_start_y: 0.0,
-            drag_start_height: 208.0,
+            drag_start_height: init_h,
             sel_anchor: None,
             sel_head: None,
             selecting: false,
@@ -160,6 +161,10 @@ impl TerminalDock {
 
     pub fn is_dragging_resize(&self) -> bool {
         self.dragging_resize
+    }
+
+    pub fn height_px(&self) -> f32 {
+        self.height_px
     }
 
     pub fn is_selecting(&self) -> bool {
