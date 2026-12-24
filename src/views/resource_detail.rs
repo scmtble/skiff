@@ -11,12 +11,13 @@ use crate::k8s::resources::{
     parse_memory_bytes,
 };
 use crate::k8s::runtime;
-use crate::k8s::watcher::{PodMetric, fetch_pod_container_metrics};
+use crate::k8s::watcher::{PodMetric, fetch_pod_container_metrics, fetch_pod_container_metrics_result};
+use crate::preferences::MetricsRefreshInterval;
 use crate::theme::ThemePalette;
 use crate::ui::ansi::parse_ansi_line;
 use crate::ui::code_editor::{CodeEditor, CodeEditorEvent};
 use crate::ui::components::{
-    btn_ghost, btn_outline, btn_primary, chip,
+    btn_copy_permalink, btn_ghost, btn_outline, btn_primary, btn_refresh_metrics, chip,
     empty_state, icon_svg, no_window_drag, status_dot, window_header_bar,
 };
 use crate::ui::log_viewer::{
@@ -280,6 +281,9 @@ pub struct ResourceDetailView {
 
     watch_abort: Option<AbortHandle>,
     _watch_task: Option<gpui::Task<()>>,
+    _manual_metrics_task: Option<gpui::Task<()>>,
+    metrics_interval: MetricsRefreshInterval,
+    pending_toast_emit: Option<(String, Option<String>, bool)>,
     subtab_initialized: bool,
 
     focus_handle: gpui::FocusHandle,
@@ -313,6 +317,7 @@ impl ResourceDetailView {
         initial_subtab: DetailSubTab,
         saved_log_prefs: &crate::preferences::LogViewerPrefs,
         saved_labels_collapsed: bool,
+        metrics_interval: MetricsRefreshInterval,
         theme: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -504,6 +509,9 @@ impl ResourceDetailView {
             hscroll_drag: None,
             watch_abort: None,
             _watch_task: None,
+            _manual_metrics_task: None,
+            metrics_interval,
+            pending_toast_emit: None,
             subtab_initialized: false,
             focus_handle: cx.focus_handle(),
             _sub: sub,
@@ -534,6 +542,149 @@ impl ResourceDetailView {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.start_watch(true, cx);
+    }
+
+    /// Exact Aptakube detail views that expose the Refresh Metrics (`x_`) button in the header.
+    pub fn supports_metrics(kind: &str) -> bool {
+        matches!(
+            kind,
+            "Node"
+                | "Pod"
+                | "Deployment"
+                | "StatefulSet"
+                | "DaemonSet"
+                | "ReplicaSet"
+                | "Rollout"
+                | "Service"
+                | "PodDisruptionBudget"
+        )
+    }
+
+    pub fn set_metrics_interval(&mut self, interval: MetricsRefreshInterval, cx: &mut Context<Self>) {
+        if self.metrics_interval != interval {
+            self.metrics_interval = interval;
+            if Self::supports_metrics(&self.spec.kind) {
+                self.start_watch(false, cx);
+            }
+        }
+    }
+
+    /// 1:1 Aptakube `b_` manual metrics refresh for Detail views: bypasses cache and shows toast.
+    pub fn refresh_metrics_manual(&mut self, cx: &mut Context<Self>) {
+        if !Self::supports_metrics(&self.spec.kind) {
+            return;
+        }
+        let pool = self.pool.clone();
+        let store = pool.store().clone();
+        let kind = self.spec.kind.clone();
+        let ctx = self.context.clone();
+        let ns = self.namespace.clone();
+        let name = self.name.clone();
+        let running_names: Vec<String> = if matches!(
+            kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Rollout"
+        ) {
+            self.related_pods
+                .iter()
+                .filter(|p| p.raw.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running"))
+                .take(6)
+                .map(|p| p.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        type ManualMetricsRes = Result<
+            (Option<f64>, Option<u64>, HashMap<String, PodMetric>, HashMap<String, (f64, u64)>),
+            String,
+        >;
+        let (tx, rx) = async_channel::bounded::<ManualMetricsRes>(1);
+
+        runtime::spawn(async move {
+            let res: ManualMetricsRes = if kind == "Node" {
+                let (nm_res, pm_res) = tokio::join!(
+                    store.fetch_node_metrics_cached_result(&pool, &ctx, Duration::ZERO),
+                    store.fetch_pod_metrics_cached_result(&pool, &ctx, Duration::ZERO),
+                );
+                match (nm_res, pm_res) {
+                    (Ok(nm), Ok(pm)) => {
+                        let m = nm.get(&name);
+                        Ok((m.map(|x| x.cpu_m), m.map(|x| x.mem_bytes), pm, HashMap::new()))
+                    }
+                    (Ok(nm), Err(_)) => {
+                        let m = nm.get(&name);
+                        Ok((m.map(|x| x.cpu_m), m.map(|x| x.mem_bytes), HashMap::new(), HashMap::new()))
+                    }
+                    (Err(e), _) => Err(e),
+                }
+            } else if kind == "Pod" {
+                if let Some(ns_str) = ns.as_deref() {
+                    match fetch_pod_container_metrics_result(&pool, &ctx, ns_str, &name).await {
+                        Ok(cm) => Ok((None, None, HashMap::new(), cm)),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err("Missing pod namespace".to_string())
+                }
+            } else {
+                match store.fetch_pod_metrics_cached_result(&pool, &ctx, Duration::ZERO).await {
+                    Ok(pm) => {
+                        let mut cm_total: HashMap<String, (f64, u64)> = HashMap::new();
+                        if let Some(ns_str) = ns.as_deref() {
+                            for pname in running_names {
+                                let cm = fetch_pod_container_metrics(&pool, &ctx, ns_str, &pname).await;
+                                for (cname, (cpu, mem)) in cm {
+                                    let e = cm_total.entry(cname).or_insert((0.0, 0));
+                                    e.0 += cpu;
+                                    e.1 = e.1.saturating_add(mem);
+                                }
+                            }
+                        }
+                        Ok((None, None, pm, cm_total))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            let _ = tx.send(res).await;
+        });
+
+        self._manual_metrics_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok((nc, nm, pm, cm)) => {
+                        if nc.is_some() || nm.is_some() {
+                            this.node_cpu_usage_m = nc;
+                            this.node_mem_usage_bytes = nm;
+                        }
+                        if !pm.is_empty() {
+                            for pod in &mut this.related_pods {
+                                let key = format!("{}/{}", pod.namespace.as_deref().unwrap_or(""), pod.name);
+                                if let Some(m) = pm.get(&key) {
+                                    pod.apply_metrics(Some(m.cpu_m), Some(m.mem_bytes));
+                                }
+                            }
+                        }
+                        if !cm.is_empty() {
+                            this.container_metrics = cm;
+                        }
+                        this.pending_toast_emit = Some((
+                            "Refresh Metrics".to_string(),
+                            Some("Metrics were refreshed successfully.".to_string()),
+                            false,
+                        ));
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        this.pending_toast_emit = Some((
+                            "Refresh Metrics Failed".to_string(),
+                            Some("Is metrics-server or prometheus-adapter running?".to_string()),
+                            true,
+                        ));
+                        cx.notify();
+                    }
+                });
+            }
+        }));
     }
 
     fn needs_related_pods(kind: &str) -> bool {
@@ -776,6 +927,7 @@ impl ResourceDetailView {
         let ns = self.namespace.clone();
         let name = self.name.clone();
         let spec = self.spec.clone();
+        let metrics_poll_dur = self.metrics_interval.duration();
 
         type DetailPayload = Result<
             (
@@ -950,7 +1102,7 @@ impl ResourceDetailView {
                 ))
             };
 
-            // Initial emit + immediate metrics fetch
+            // Initial emit + immediate metrics fetch (respecting Disabled setting)
             let mut latest_related = Vec::new();
             if let Some((payload, rel)) =
                 build_and_send(&subs, &fallback_item, node_cpu_m, node_mem_b, &pod_metrics_map, &container_metrics)
@@ -960,22 +1112,24 @@ impl ResourceDetailView {
                     return;
                 }
             }
-            let (nc, nm, pm, cm) =
-                refresh_metrics(&pool, &store, &spec, &ctx, ns.as_deref(), &name, &latest_related, metric_age).await;
-            node_cpu_m = nc;
-            node_mem_b = nm;
-            pod_metrics_map = pm;
-            container_metrics = cm;
-            if let Some((payload, rel)) =
-                build_and_send(&subs, &fallback_item, node_cpu_m, node_mem_b, &pod_metrics_map, &container_metrics)
-            {
-                latest_related = rel;
-                if tx.send(payload).await.is_err() {
-                    return;
+            if metrics_poll_dur.is_some() || force_resync {
+                let (nc, nm, pm, cm) =
+                    refresh_metrics(&pool, &store, &spec, &ctx, ns.as_deref(), &name, &latest_related, metric_age).await;
+                node_cpu_m = nc;
+                node_mem_b = nm;
+                pod_metrics_map = pm;
+                container_metrics = cm;
+                if let Some((payload, rel)) =
+                    build_and_send(&subs, &fallback_item, node_cpu_m, node_mem_b, &pod_metrics_map, &container_metrics)
+                {
+                    latest_related = rel;
+                    if tx.send(payload).await.is_err() {
+                        return;
+                    }
                 }
             }
 
-            let mut metrics_tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut metrics_tick = tokio::time::interval(metrics_poll_dur.unwrap_or(Duration::from_secs(3600)));
             metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             metrics_tick.tick().await;
 
@@ -987,7 +1141,10 @@ impl ResourceDetailView {
                             fallback_item = None;
                         }
                     }
-                    _ = metrics_tick.tick() => {
+                    _ = metrics_tick.tick(), if metrics_poll_dur.is_some() => {
+                        let poll_age = metrics_poll_dur
+                            .unwrap_or(Duration::from_secs(15))
+                            .min(Duration::from_secs(10));
                         let (nc, nm, pm, cm) = refresh_metrics(
                             &pool,
                             &store,
@@ -996,7 +1153,7 @@ impl ResourceDetailView {
                             ns.as_deref(),
                             &name,
                             &latest_related,
-                            std::time::Duration::from_secs(10),
+                            poll_age,
                         )
                         .await;
                         node_cpu_m = nc;
@@ -1013,7 +1170,7 @@ impl ResourceDetailView {
                     if tx.send(payload).await.is_err() {
                         break;
                     }
-                    if newly_found_pods && container_metrics.is_empty() {
+                    if newly_found_pods && container_metrics.is_empty() && metrics_poll_dur.is_some() {
                         let (nc, nm, pm, cm) = refresh_metrics(
                             &pool,
                             &store,
@@ -1755,6 +1912,12 @@ impl ResourceDetailView {
                 oa(DetailAction::SaveLabelsCollapsed { kind, collapsed }, w, cx);
             });
         }
+        if let Some((title, message, is_error)) = self.pending_toast_emit.take() {
+            let oa = on_action.clone();
+            window.defer(cx, move |w, cx| {
+                oa(DetailAction::Toast { title, message, is_error }, w, cx);
+            });
+        }
 
         let severity = self.item.as_ref().map(|i| i.severity).unwrap_or(StatusSeverity::Neutral);
         let age_str = self
@@ -1764,64 +1927,309 @@ impl ResourceDetailView {
             .map(format_age)
             .unwrap_or_default();
 
-        // Action buttons (rendered on the right side of the sub-tab strip, matching Aptakube)
+        // Sub-tab right action bar (1:1 Aptakube `Ir` TabActions portal: strictly scoped to active sub-tab!)
+        let is_overview_tab = if self.spec.is_helm_virtual {
+            self.helm_subtab == HelmSubTab::Overview
+        } else {
+            !self.show_revisions_tab
+                && self.active_container_tab.is_none()
+                && self.subtab == DetailSubTab::Overview
+        };
+        let is_yaml_tab = !self.spec.is_helm_virtual
+            && !self.show_revisions_tab
+            && self.active_container_tab.is_none()
+            && self.subtab == DetailSubTab::Yaml;
+        let is_container_tab = self.spec.kind == "Pod" && self.active_container_tab.is_some();
+
         let mut actions = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
-        if matches!(
-            self.spec.kind.as_str(),
-            "Pod" | "Service" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
-        ) {
-            if let Some(ns) = self.namespace.clone() {
-                let port_ptr = if self.spec.kind == "Pod" {
-                    "/spec/containers/0/ports/0/containerPort"
-                } else if self.spec.kind == "Service" {
-                    "/spec/ports/0/port"
-                } else {
-                    "/spec/template/spec/containers/0/ports/0/containerPort"
-                };
-                let first_port = self
-                    .raw
-                    .as_ref()
-                    .and_then(|r| r.pointer(port_ptr))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(80) as u16;
-                let (pf_kind, pf_name) = if self.spec.kind == "DaemonSet" {
-                    if let Some(first_pod) = self.related_pods.first() {
-                        ("Pod".to_string(), first_pod.name.clone())
+        if is_overview_tab {
+            if matches!(
+                self.spec.kind.as_str(),
+                "Pod" | "Service" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
+            ) {
+                if let Some(ns) = self.namespace.clone() {
+                    let port_ptr = if self.spec.kind == "Pod" {
+                        "/spec/containers/0/ports/0/containerPort"
+                    } else if self.spec.kind == "Service" {
+                        "/spec/ports/0/port"
+                    } else {
+                        "/spec/template/spec/containers/0/ports/0/containerPort"
+                    };
+                    let first_port = self
+                        .raw
+                        .as_ref()
+                        .and_then(|r| r.pointer(port_ptr))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(80) as u16;
+                    let (pf_kind, pf_name) = if self.spec.kind == "DaemonSet" {
+                        if let Some(first_pod) = self.related_pods.first() {
+                            ("Pod".to_string(), first_pod.name.clone())
+                        } else {
+                            (self.spec.kind.clone(), self.name.clone())
+                        }
                     } else {
                         (self.spec.kind.clone(), self.name.clone())
-                    }
-                } else {
-                    (self.spec.kind.clone(), self.name.clone())
-                };
-                let oa_pf = on_action.clone();
-                let c = self.context.clone();
+                    };
+                    let oa_pf = on_action.clone();
+                    let c = self.context.clone();
+                    actions = actions.child(
+                        btn_ghost("det-pf-btn", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_pf(
+                                    DetailAction::OpenPortForward {
+                                        context: c.clone(),
+                                        namespace: ns.clone(),
+                                        kind: pf_kind.clone(),
+                                        name: pf_name.clone(),
+                                        port: first_port,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_svg("icons/plug.svg", 15.0, theme.icon_default)),
+                    );
+                }
+            }
+            if self.spec.kind == "Node" {
+                let unsched = self.raw.as_ref().and_then(|r| r.pointer("/spec/unschedulable")).and_then(|v| v.as_bool()).unwrap_or(false);
+                let oa_ns = on_action.clone();
+                let (c2, n2) = (self.context.clone(), self.name.clone());
                 actions = actions.child(
-                    btn_ghost("det-pf-btn", theme)
+                    btn_ghost("det-node-shell", theme)
                         .size(px(28.0))
                         .p_0()
                         .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_pf(
-                                DetailAction::OpenPortForward {
+                            oa_ns(DetailAction::OpenNodeShell { context: c2.clone(), node: n2.clone() }, window, cx);
+                        }))
+                        .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
+                );
+                let oa_cd = on_action.clone();
+                let (c, n) = (self.context.clone(), self.name.clone());
+                actions = actions.child(
+                    btn_ghost("det-cordon", theme)
+                        .size(px(28.0))
+                        .p_0()
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_cd(DetailAction::ToggleCordon { context: c.clone(), name: n.clone(), unschedulable: !unsched }, window, cx);
+                        }))
+                        .child(icon_svg(
+                            if unsched { "icons/unlock.svg" } else { "icons/lock.svg" },
+                            15.0,
+                            if unsched { theme.warning_icon } else { theme.icon_default },
+                        )),
+                );
+                let oa_dr = on_action.clone();
+                let (c_dr, n_dr) = (self.context.clone(), self.name.clone());
+                actions = actions.child(
+                    btn_outline("det-drain", "Drain", theme)
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .text_size(px(12.0))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_dr(DetailAction::DrainNode { context: c_dr.clone(), name: n_dr.clone() }, window, cx);
+                        })),
+                );
+            }
+            if self.spec.supports_scale() {
+                if let Some(ns) = self.namespace.clone() {
+                    let reps = self.raw.as_ref().and_then(|r| r.pointer("/spec/replicas")).and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                    let oa_sc = on_action.clone();
+                    let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
+                    actions = actions.child(
+                        btn_ghost("det-scale", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_sc(DetailAction::Scale { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone(), replicas: reps }, window, cx);
+                            }))
+                            .child(icon_svg("icons/sliders.svg", 15.0, theme.icon_default)),
+                    );
+                }
+            }
+            if self.spec.supports_restart() {
+                if let Some(ns) = self.namespace.clone() {
+                    let oa_rs = on_action.clone();
+                    let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
+                    actions = actions.child(
+                        btn_ghost("det-restart", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_rs(DetailAction::Restart { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
+                            }))
+                            .child(icon_svg("icons/refresh.svg", 15.0, theme.icon_default)),
+                    );
+                }
+            }
+            if self.spec.kind == "CronJob" {
+                if let Some(ns) = self.namespace.clone() {
+                    let suspended = self
+                        .raw
+                        .as_ref()
+                        .and_then(|r| r.pointer("/spec/suspend"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let oa_tr = on_action.clone();
+                    let (c, ns_tr, nm) = (self.context.clone(), ns.clone(), self.name.clone());
+                    actions = actions.child(
+                        btn_ghost("det-trigger", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_tr(DetailAction::TriggerCronJob { context: c.clone(), namespace: ns_tr.clone(), name: nm.clone() }, window, cx);
+                            }))
+                            .child(icon_svg("icons/play.svg", 15.0, theme.icon_default)),
+                    );
+                    let oa_sus = on_action.clone();
+                    let (c_s, ns_s, nm_s) = (self.context.clone(), ns, self.name.clone());
+                    actions = actions.child(
+                        btn_ghost("det-cj-suspend", theme)
+                            .size(px(28.0))
+                            .p_0()
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_sus(
+                                    DetailAction::ToggleCronJobSuspend {
+                                        context: c_s.clone(),
+                                        namespace: ns_s.clone(),
+                                        name: nm_s.clone(),
+                                        suspend: !suspended,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_svg(
+                                if suspended { "icons/play.svg" } else { "icons/pause.svg" },
+                                15.0,
+                                if suspended { theme.warning_icon } else { theme.icon_default },
+                            )),
+                    );
+                }
+            }
+            if self.spec.is_helm_virtual {
+                if let Some(ns) = self.namespace.clone() {
+                    let cur_rev = self.helm_decoded.as_ref().map(|h| h.version).unwrap_or(1);
+                    if cur_rev > 1 {
+                        let oa_rb = on_action.clone();
+                        let (c_rb, ns_rb, nm_rb) = (self.context.clone(), ns.clone(), self.name.clone());
+                        actions = actions.child(
+                            btn_outline("det-helm-rollback", "Rollback", theme)
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .text_size(px(12.0))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    oa_rb(
+                                        DetailAction::HelmRollback {
+                                            context: c_rb.clone(),
+                                            namespace: ns_rb.clone(),
+                                            name: nm_rb.clone(),
+                                            revision: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                    let oa_un = on_action.clone();
+                    let (c_un, ns_un, nm_un) = (self.context.clone(), ns, self.name.clone());
+                    actions = actions.child(
+                        no_window_drag(
+                            div()
+                                .id("det-helm-uninstall")
+                                .size(px(28.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.danger_bg_subtle))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    oa_un(
+                                        DetailAction::HelmUninstall {
+                                            context: c_un.clone(),
+                                            namespace: ns_un.clone(),
+                                            name: nm_un.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
+                        ),
+                    );
+                }
+            }
+            if let Some(reconcile_label) = self.spec.supports_reconcile() {
+                let oa_rec = on_action.clone();
+                let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
+                actions = actions.child(
+                    btn_outline("det-reconcile", reconcile_label, theme)
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .text_size(px(12.0))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_rec(
+                                DetailAction::Reconcile {
                                     context: c.clone(),
                                     namespace: ns.clone(),
-                                    kind: pf_kind.clone(),
-                                    name: pf_name.clone(),
-                                    port: first_port,
+                                    spec: sp.clone(),
+                                    name: nm.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            if !self.spec.is_helm_virtual {
+                let oa_del = on_action.clone();
+                let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
+                actions = actions.child(
+                    no_window_drag(
+                        div()
+                            .id("det-delete")
+                            .size(px(28.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.danger_bg_subtle))
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                oa_del(DetailAction::Delete { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
+                            }))
+                            .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
+                    ),
+                );
+            }
+        } else if is_container_tab {
+            if let (Some(ns), Some(ctr_name)) = (self.namespace.clone(), self.active_container_tab.clone()) {
+                let oa_sh = on_action.clone();
+                let (c_sh, p_sh) = (self.context.clone(), self.name.clone());
+                actions = actions.child(
+                    btn_ghost("det-ctr-shell", theme)
+                        .size(px(28.0))
+                        .p_0()
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            oa_sh(
+                                DetailAction::OpenShell {
+                                    context: c_sh.clone(),
+                                    namespace: ns.clone(),
+                                    pod: p_sh.clone(),
+                                    container: Some(ctr_name.clone()),
                                 },
                                 window,
                                 cx,
                             );
                         }))
-                        .child(icon_svg("icons/plug.svg", 15.0, theme.icon_default)),
+                        .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
                 );
             }
-        }
-        // YAML tab actions in sub-tab right action bar (1:1 Aptakube YamlView portal)
-        if !self.spec.is_helm_virtual
-            && !self.show_revisions_tab
-            && self.active_container_tab.is_none()
-            && self.subtab == DetailSubTab::Yaml
-        {
+        } else if is_yaml_tab {
             let oa_copy_yaml = on_action.clone();
             actions = actions.child(
                 btn_ghost("det-yaml-copy", theme)
@@ -1862,260 +2270,28 @@ impl ResourceDetailView {
                     )),
             );
         }
-        if self.spec.kind == "Pod" {
-            if let (Some(ns), Some(ctr_name)) = (self.namespace.clone(), self.active_container_tab.clone()) {
-                let oa_sh = on_action.clone();
-                let (c_sh, p_sh) = (self.context.clone(), self.name.clone());
-                actions = actions.child(
-                    btn_ghost("det-ctr-shell", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_sh(
-                                DetailAction::OpenShell {
-                                    context: c_sh.clone(),
-                                    namespace: ns.clone(),
-                                    pod: p_sh.clone(),
-                                    container: Some(ctr_name.clone()),
-                                },
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
-                );
-            }
-        }
-        if self.spec.kind == "Node" {
-            let unsched = self.raw.as_ref().and_then(|r| r.pointer("/spec/unschedulable")).and_then(|v| v.as_bool()).unwrap_or(false);
-            let oa_ns = on_action.clone();
-            let (c2, n2) = (self.context.clone(), self.name.clone());
-            actions = actions.child(
-                btn_ghost("det-node-shell", theme)
-                    .size(px(28.0))
-                    .p_0()
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_ns(DetailAction::OpenNodeShell { context: c2.clone(), node: n2.clone() }, window, cx);
-                    }))
-                    .child(icon_svg("icons/terminal.svg", 15.0, theme.icon_default)),
-            );
-            let oa_cd = on_action.clone();
-            let (c, n) = (self.context.clone(), self.name.clone());
-            actions = actions.child(
-                btn_ghost("det-cordon", theme)
-                    .size(px(28.0))
-                    .p_0()
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_cd(DetailAction::ToggleCordon { context: c.clone(), name: n.clone(), unschedulable: !unsched }, window, cx);
-                    }))
-                    .child(icon_svg(
-                        if unsched { "icons/unlock.svg" } else { "icons/lock.svg" },
-                        15.0,
-                        if unsched { theme.warning_icon } else { theme.icon_default },
-                    )),
-            );
-            let oa_dr = on_action.clone();
-            let (c_dr, n_dr) = (self.context.clone(), self.name.clone());
-            actions = actions.child(
-                btn_outline("det-drain", "Drain", theme)
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .text_size(px(12.0))
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_dr(DetailAction::DrainNode { context: c_dr.clone(), name: n_dr.clone() }, window, cx);
-                    })),
-            );
-        }
-        if self.spec.supports_scale() {
-            if let Some(ns) = self.namespace.clone() {
-                let reps = self.raw.as_ref().and_then(|r| r.pointer("/spec/replicas")).and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-                let oa_sc = on_action.clone();
-                let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
-                actions = actions.child(
-                    btn_ghost("det-scale", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_sc(DetailAction::Scale { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone(), replicas: reps }, window, cx);
-                        }))
-                        .child(icon_svg("icons/sliders.svg", 15.0, theme.icon_default)),
-                );
-            }
-        }
-        if self.spec.supports_restart() {
-            if let Some(ns) = self.namespace.clone() {
-                let oa_rs = on_action.clone();
-                let (c, nm, sp) = (self.context.clone(), self.name.clone(), self.spec.clone());
-                actions = actions.child(
-                    btn_ghost("det-restart", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_rs(DetailAction::Restart { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
-                        }))
-                        .child(icon_svg("icons/refresh.svg", 15.0, theme.icon_default)),
-                );
-            }
-        }
-        if self.spec.kind == "CronJob" {
-            if let Some(ns) = self.namespace.clone() {
-                let suspended = self
-                    .raw
-                    .as_ref()
-                    .and_then(|r| r.pointer("/spec/suspend"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let oa_tr = on_action.clone();
-                let (c, ns_tr, nm) = (self.context.clone(), ns.clone(), self.name.clone());
-                actions = actions.child(
-                    btn_ghost("det-trigger", theme)
-                        .size(px(28.0))
-                        .p_0()
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_tr(DetailAction::TriggerCronJob { context: c.clone(), namespace: ns_tr.clone(), name: nm.clone() }, window, cx);
-                        }))
-                        .child(icon_svg("icons/play.svg", 15.0, theme.icon_default)),
-                );
-                let oa_sus = on_action.clone();
-                let (c_s, ns_s, nm_s) = (self.context.clone(), ns, self.name.clone());
-                actions = actions.child(
-                    btn_outline("det-cj-suspend", if suspended { "Resume" } else { "Suspend" }, theme)
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .text_size(px(12.0))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_sus(
-                                DetailAction::ToggleCronJobSuspend {
-                                    context: c_s.clone(),
-                                    namespace: ns_s.clone(),
-                                    name: nm_s.clone(),
-                                    suspend: !suspended,
-                                },
-                                window,
-                                cx,
-                            );
-                        })),
-                );
-            }
-        }
-        if self.spec.is_helm_virtual {
-            if let Some(ns) = self.namespace.clone() {
-                let cur_rev = self.helm_decoded.as_ref().map(|h| h.version).unwrap_or(1);
-                if cur_rev > 1 {
-                    let oa_rb = on_action.clone();
-                    let (c_rb, ns_rb, nm_rb) = (self.context.clone(), ns.clone(), self.name.clone());
-                    actions = actions.child(
-                        btn_outline("det-helm-rollback", "Rollback", theme)
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .text_size(px(12.0))
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                oa_rb(
-                                    DetailAction::HelmRollback {
-                                        context: c_rb.clone(),
-                                        namespace: ns_rb.clone(),
-                                        name: nm_rb.clone(),
-                                        revision: None,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-                let oa_un = on_action.clone();
-                let (c_un, ns_un, nm_un) = (self.context.clone(), ns, self.name.clone());
-                actions = actions.child(
-                    no_window_drag(
-                        div()
-                            .id("det-helm-uninstall")
-                            .size(px(28.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.danger_bg_subtle))
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                oa_un(
-                                    DetailAction::HelmUninstall {
-                                        context: c_un.clone(),
-                                        namespace: ns_un.clone(),
-                                        name: nm_un.clone(),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
-                    ),
-                );
-            }
-        }
-        if let Some(reconcile_label) = self.spec.supports_reconcile() {
-            let oa_rec = on_action.clone();
-            let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
-            actions = actions.child(
-                btn_outline("det-reconcile", reconcile_label, theme)
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .text_size(px(12.0))
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        oa_rec(
-                            DetailAction::Reconcile {
-                                context: c.clone(),
-                                namespace: ns.clone(),
-                                spec: sp.clone(),
-                                name: nm.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        if !self.spec.supports_restart() {
-            actions = actions.child(
-                btn_ghost("det-refresh", theme)
-                    .size(px(28.0))
-                    .p_0()
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                    .child(icon_svg("icons/refresh.svg", 14.0, theme.icon_muted)),
-            );
-        }
-        if !self.spec.is_helm_virtual {
-            let oa_del = on_action.clone();
-            let (c, ns, nm, sp) = (self.context.clone(), self.namespace.clone(), self.name.clone(), self.spec.clone());
-            actions = actions.child(
-                no_window_drag(
-                    div()
-                        .id("det-delete")
-                        .size(px(28.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.danger_bg_subtle))
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            oa_del(DetailAction::Delete { context: c.clone(), namespace: ns.clone(), spec: sp.clone(), name: nm.clone() }, window, cx);
-                        }))
-                        .child(icon_svg("icons/trash.svg", 15.0, theme.danger_icon)),
-                ),
-            );
-        }
 
-        // Aptakube-style Header: breadcrumb (`context · Kind`) + large (`namespace / name` or `name`) + copy + status dot + age
+        // 1:1 Aptakube Detail Header (`FR`): left = breadcrumb + title + copy + dot + age, right = [RefreshMetrics?] [Permalink]
         let oa_list = on_action.clone();
         let oa_copy_name = on_action.clone();
+        let oa_perm = on_action.clone();
         let list_path = self.spec.path.clone();
         let name_copy = self.name.clone();
         let ns_prefix = self.namespace.clone().filter(|ns| !ns.is_empty());
+        let show_refresh_metrics = Self::supports_metrics(&self.spec.kind);
+        let detail_permalink = format!(
+            "skiff://new_window/explore/{}/{}/{}/{}",
+            self.context,
+            self.namespace.as_deref().unwrap_or("_"),
+            self.spec.path,
+            self.name
+        );
         let header = window_header_bar(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .items_start()
+                .justify_between()
+                .gap(px(8.0))
                 .px(px(14.0))
                 .pt(px(8.0))
                 .pb(px(4.0))
@@ -2124,75 +2300,115 @@ impl ResourceDetailView {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(12.0))
-                    .child(div().text_color(theme.text_subtle).child(self.context.clone()))
-                    .child(div().text_color(theme.text_placeholder).child("·"))
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        no_window_drag(
-                            div()
-                                .id("det-kind-link")
-                                .text_color(theme.brand_400)
-                                .hover(|s| s.underline())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |_, _, w, cx| {
-                                    oa_list(DetailAction::OpenList(list_path.clone()), w, cx);
-                                }))
-                                .child(self.spec.kind.clone()),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .child(div().text_color(theme.text_subtle).child(self.context.clone()))
+                            .child(div().text_color(theme.text_placeholder).child("·"))
+                            .child(
+                                no_window_drag(
+                                    div()
+                                        .id("det-kind-link")
+                                        .text_color(theme.brand_400)
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |_, _, w, cx| {
+                                            oa_list(DetailAction::OpenList(list_path.clone()), w, cx);
+                                        }))
+                                        .child(self.spec.kind.clone()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(5.0))
+                                    .min_w_0()
+                                    .text_size(px(20.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .when_some(ns_prefix, |el, ns| {
+                                        el.child(div().text_color(theme.text_muted).child(ns))
+                                            .child(div().text_color(theme.text_subtle).child("/"))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_default)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(self.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                btn_ghost("det-copy-name", theme)
+                                    .size(px(24.0))
+                                    .p_0()
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
+                                        oa_copy_name(
+                                            DetailAction::Toast {
+                                                title: "Copied name".into(),
+                                                message: None,
+                                                is_error: false,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon_svg("icons/copy.svg", 15.0, theme.icon_muted)),
+                            )
+                            .child(status_dot(severity, 8.0, theme))
+                            .when(!age_str.is_empty(), |el| {
+                                el.child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(age_str))
+                            }),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .min_w_0()
+                    .gap(px(2.0))
+                    .flex_shrink_0()
+                    .pt(px(2.0))
+                    .when(show_refresh_metrics, |el| {
+                        el.child(
+                            btn_refresh_metrics("det-refresh-metrics", theme)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_metrics_manual(cx);
+                                })),
+                        )
+                    })
                     .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(5.0))
-                            .min_w_0()
-                            .text_size(px(20.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .when_some(ns_prefix, |el, ns| {
-                                el.child(div().text_color(theme.text_muted).child(ns))
-                                    .child(div().text_color(theme.text_subtle).child("/"))
-                            })
-                            .child(
-                                div()
-                                    .text_color(theme.text_default)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(self.name.clone()),
-                            ),
-                    )
-                    .child(
-                        btn_ghost("det-copy-name", theme)
-                            .size(px(24.0))
-                            .p_0()
-                            .on_click(cx.listener(move |_, _, w, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(name_copy.clone()));
-                                oa_copy_name(
+                        btn_copy_permalink("det-permalink", theme).on_click(cx.listener(
+                            move |_, _, w, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(detail_permalink.clone()));
+                                oa_perm(
                                     DetailAction::Toast {
-                                        title: "Copied name".into(),
+                                        title: "Permalink copied to clipboard".into(),
                                         message: None,
                                         is_error: false,
                                     },
                                     w,
                                     cx,
                                 );
-                            }))
-                            .child(icon_svg("icons/copy.svg", 15.0, theme.icon_muted)),
-                    )
-                    .child(status_dot(severity, 8.0, theme))
-                    .when(!age_str.is_empty(), |el| {
-                        el.child(div().text_size(px(12.0)).text_color(theme.text_subtle).child(age_str))
-                    }),
+                            },
+                        )),
+                    ),
             );
 
         // Sub-tab strip (tabs left, action toolbar right — matching Aptakube, with per-container tabs for Pod and Revisions for Deployment!)

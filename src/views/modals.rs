@@ -1,7 +1,9 @@
 use crate::k8s::contexts::{KubeContextInfo, discover_kubeconfig_paths};
 use crate::k8s::portforward::PortForwardEntry;
 use crate::k8s::resources::{CrdSpec, ResourceItem, ResourceSpec, nav_groups_with_crds, resource_aliases};
-use crate::preferences::{InitialView, Preferences, StartupBehaviour, Workspace};
+use crate::preferences::{
+    InitialView, MetricsRefreshInterval, Preferences, StartupBehaviour, Workspace,
+};
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui::code_editor::CodeEditor;
 use crate::ui::components::{
@@ -46,6 +48,7 @@ pub enum ModalAction {
     SetTheme(ThemeMode),
     SetInitialView(InitialView),
     SetStartupBehaviour(StartupBehaviour),
+    SetMetricsRefreshInterval(MetricsRefreshInterval),
     SetLogFontSize(f32),
     SetLogFontFamily(String),
     SetTerminalFontSize(f32),
@@ -1402,6 +1405,24 @@ fn render_settings_general(
             div().flex().gap(px(6.0))
                 .child(seg_btn("sb-sel", "Context Selector", prefs.startup_behaviour == StartupBehaviour::ContextSelector, theme).on_click(cx.listener(move |_, _, w, cx| oa_sb1(ModalAction::SetStartupBehaviour(StartupBehaviour::ContextSelector), w, cx))))
                 .child(seg_btn("sb-prev", "Previous Context", prefs.startup_behaviour == StartupBehaviour::PreviousContext, theme).on_click(cx.listener(move |_, _, w, cx| oa_sb2(ModalAction::SetStartupBehaviour(StartupBehaviour::PreviousContext), w, cx)))),
+            theme,
+        ))
+        .child(div().h(px(1.0)).bg(theme.border_subtle))
+        .child(setting_row(
+            "Metrics Refresh Interval",
+            div().flex().gap(px(5.0)).children(MetricsRefreshInterval::ALL.iter().copied().map(|iv| {
+                let oa_mi = on_action.clone();
+                let label = iv.label();
+                seg_btn(
+                    gpui::SharedString::from(format!("mi-{label}")),
+                    label,
+                    prefs.metrics_refresh_interval == iv,
+                    theme,
+                )
+                .on_click(cx.listener(move |_, _, w, cx| {
+                    oa_mi(ModalAction::SetMetricsRefreshInterval(iv), w, cx);
+                }))
+            })),
             theme,
         ))
 }

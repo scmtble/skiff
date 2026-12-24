@@ -29,6 +29,56 @@ pub enum StartupBehaviour {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MetricsRefreshInterval {
+    #[serde(rename = "5s")]
+    Sec5,
+    #[serde(rename = "10s")]
+    Sec10,
+    #[default]
+    #[serde(rename = "15s")]
+    Sec15,
+    #[serde(rename = "30s")]
+    Sec30,
+    #[serde(rename = "60s")]
+    Sec60,
+    #[serde(rename = "Disabled")]
+    Disabled,
+}
+
+impl MetricsRefreshInterval {
+    pub const ALL: &'static [Self] = &[
+        Self::Sec5,
+        Self::Sec10,
+        Self::Sec15,
+        Self::Sec30,
+        Self::Sec60,
+        Self::Disabled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sec5 => "5s",
+            Self::Sec10 => "10s",
+            Self::Sec15 => "15s",
+            Self::Sec30 => "30s",
+            Self::Sec60 => "60s",
+            Self::Disabled => "Disabled",
+        }
+    }
+
+    pub fn duration(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Sec5 => Some(std::time::Duration::from_secs(5)),
+            Self::Sec10 => Some(std::time::Duration::from_secs(10)),
+            Self::Sec15 => Some(std::time::Duration::from_secs(15)),
+            Self::Sec30 => Some(std::time::Duration::from_secs(30)),
+            Self::Sec60 => Some(std::time::Duration::from_secs(60)),
+            Self::Disabled => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ViewMode {
     #[default]
@@ -250,7 +300,11 @@ pub struct Preferences {
     #[serde(default)]
     pub column_widths: HashMap<String, HashMap<String, f32>>,
     #[serde(default)]
+    pub hidden_columns: HashMap<String, Vec<String>>,
+    #[serde(default)]
     pub table_sorts: HashMap<String, TableSortPref>,
+    #[serde(default)]
+    pub metrics_refresh_interval: MetricsRefreshInterval,
     #[serde(default)]
     pub window_state: Option<WindowBoundsState>,
     #[serde(default = "default_sidebar_width")]
@@ -307,7 +361,9 @@ impl Default for Preferences {
             skipped_version: None,
             update_feed_url: None,
             column_widths: HashMap::new(),
+            hidden_columns: HashMap::new(),
             table_sorts: HashMap::new(),
+            metrics_refresh_interval: MetricsRefreshInterval::default(),
             window_state: None,
             sidebar_width: default_sidebar_width(),
             sidebar_expanded_groups: None,
@@ -482,6 +538,8 @@ mod tests {
         assert_eq!(p.terminal_height, 208.0);
         assert!(p.log_viewer.show_histogram);
         assert_eq!(p.log_viewer.format, "structured");
+        assert_eq!(p.metrics_refresh_interval, MetricsRefreshInterval::Sec15);
+        assert!(p.hidden_columns.is_empty());
 
         p.window_state = Some(WindowBoundsState {
             x: 120.0,
@@ -499,10 +557,15 @@ mod tests {
                 ascending: false,
             },
         );
+        p.metrics_refresh_interval = MetricsRefreshInterval::Disabled;
+        p.hidden_columns
+            .insert("v1/Pod".into(), vec!["Pod IP".into()]);
         let json = serde_json::to_string(&p).unwrap();
         let p2: Preferences = serde_json::from_str(&json).unwrap();
         assert_eq!(p2.window_state, p.window_state);
         assert_eq!(p2.context_namespaces.get("prod"), Some(&vec!["kube-system".to_string()]));
         assert_eq!(p2.table_sorts.get("v1/Pod"), Some(&TableSortPref { column: 2, ascending: false }));
+        assert_eq!(p2.metrics_refresh_interval, MetricsRefreshInterval::Disabled);
+        assert_eq!(p2.hidden_columns.get("v1/Pod"), Some(&vec!["Pod IP".to_string()]));
     }
 }

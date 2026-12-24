@@ -35,9 +35,7 @@ pub struct TerminalDock {
     sel_anchor: Option<(usize, usize)>,
     sel_head: Option<(usize, usize)>,
     selecting: bool,
-    #[allow(dead_code)]
     selection_copied: bool,
-    copied_notice_until: Option<std::time::Instant>,
     cell_width_px: f32,
     screen_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     wake_tx: async_channel::Sender<()>,
@@ -83,7 +81,6 @@ impl TerminalDock {
             sel_head: None,
             selecting: false,
             selection_copied: false,
-            copied_notice_until: None,
             cell_width_px: 7.2,
             screen_bounds: Rc::new(Cell::new(None)),
             wake_tx,
@@ -180,15 +177,7 @@ impl TerminalDock {
 
     fn mark_copied(&mut self, cx: &mut Context<Self>) {
         self.selection_copied = true;
-        self.copied_notice_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(1200));
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(1250))
-                .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
     }
 
     fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
@@ -670,12 +659,6 @@ impl Render for TerminalDock {
             }),
             _ => None,
         });
-        let has_active_session = show_body && self.sessions.get(self.active_idx).is_some();
-
-        let show_copied = self
-            .copied_notice_until
-            .map(|until| std::time::Instant::now() < until)
-            .unwrap_or(false);
 
         let header = div()
             .flex()
@@ -776,37 +759,6 @@ impl Render for TerminalDock {
                                         .text_color(theme.text_muted)
                                         .child("Debug (busybox)"),
                                 ),
-                        )
-                    })
-                    .when(has_active_session, |el| {
-                        el.child(
-                            btn_ghost("term-copy-btn", &theme)
-                                .h(px(20.0))
-                                .px(px(6.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.copy_selection_or_all(cx);
-                                }))
-                                .child(icon_svg(
-                                    if show_copied { "icons/check.svg" } else { "icons/copy.svg" },
-                                    11.0,
-                                    if show_copied { theme.success_icon } else { theme.icon_muted },
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(if show_copied { theme.success_text } else { theme.text_subtle })
-                                        .child(if show_copied { "Copied" } else { "Copy" }),
-                                ),
-                        )
-                        .child(
-                            btn_ghost("term-paste-btn", &theme)
-                                .h(px(20.0))
-                                .px(px(6.0))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    window.focus(&this.focus_handle, cx);
-                                    this.paste_clipboard(cx);
-                                }))
-                                .child(div().text_size(px(11.0)).text_color(theme.text_subtle).child("Paste")),
                         )
                     })
                     .when(show_body, |el| {

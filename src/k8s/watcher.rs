@@ -128,53 +128,50 @@ fn parse_crd(val: &Value) -> Option<CrdSpec> {
     })
 }
 
-pub async fn fetch_node_metrics(pool: &ClusterPool, context: &str) -> HashMap<String, NodeMetric> {
-    let mut map = HashMap::new();
-    let Ok(client) = pool.client_for(context).await else {
-        return map;
-    };
+pub async fn fetch_node_metrics_result(
+    pool: &ClusterPool,
+    context: &str,
+) -> Result<HashMap<String, NodeMetric>, String> {
+    let client = pool.client_for(context).await.map_err(|e| e.to_string())?;
     let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "NodeMetrics");
     let mut ar = kube::api::ApiResource::from_gvk(&gvk);
     ar.plural = "nodes".to_string();
     let api: Api<DynamicObject> = Api::all_with(client, &ar);
-    if let Ok(list) = api.list(&ListParams::default()).await {
-        for obj in list.items {
-            if let Ok(val) = serde_json::to_value(&obj) {
-                let Some(name) = val.pointer("/metadata/name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let cpu_m = val
-                    .pointer("/usage/cpu")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_cpu_millicores)
-                    .unwrap_or(0.0);
-                let mem_bytes = val
-                    .pointer("/usage/memory")
-                    .and_then(|v| v.as_str())
-                    .and_then(parse_memory_bytes)
-                    .unwrap_or(0);
-                map.insert(
-                    name.to_string(),
-                    NodeMetric {
-                        cpu_m,
-                        mem_bytes,
-                    },
-                );
-            }
+    let list = api.list(&ListParams::default()).await.map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for obj in list.items {
+        if let Ok(val) = serde_json::to_value(&obj) {
+            let Some(name) = val.pointer("/metadata/name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let cpu_m = val
+                .pointer("/usage/cpu")
+                .and_then(|v| v.as_str())
+                .and_then(parse_cpu_millicores)
+                .unwrap_or(0.0);
+            let mem_bytes = val
+                .pointer("/usage/memory")
+                .and_then(|v| v.as_str())
+                .and_then(parse_memory_bytes)
+                .unwrap_or(0);
+            map.insert(
+                name.to_string(),
+                NodeMetric {
+                    cpu_m,
+                    mem_bytes,
+                },
+            );
         }
     }
-    map
+    Ok(map)
 }
 
-pub async fn fetch_pod_metrics(
+pub async fn fetch_pod_metrics_result(
     pool: &ClusterPool,
     context: &str,
     namespace: Option<&str>,
-) -> HashMap<String, PodMetric> {
-    let mut map = HashMap::new();
-    let Ok(client) = pool.client_for(context).await else {
-        return map;
-    };
+) -> Result<HashMap<String, PodMetric>, String> {
+    let client = pool.client_for(context).await.map_err(|e| e.to_string())?;
     let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
     let mut ar = kube::api::ApiResource::from_gvk(&gvk);
     ar.plural = "pods".to_string();
@@ -182,83 +179,91 @@ pub async fn fetch_pod_metrics(
         Some(ns) if !ns.is_empty() => Api::namespaced_with(client, ns, &ar),
         _ => Api::all_with(client, &ar),
     };
-    if let Ok(list) = api.list(&ListParams::default()).await {
-        for obj in list.items {
-            if let Ok(val) = serde_json::to_value(&obj) {
-                let Some(name) = val.pointer("/metadata/name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let ns = val
-                    .pointer("/metadata/namespace")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let mut cpu_m = 0.0;
-                let mut mem_bytes = 0u64;
-                if let Some(cs) = val.get("containers").and_then(|v| v.as_array()) {
-                    for c in cs {
-                        cpu_m += c
-                            .pointer("/usage/cpu")
-                            .and_then(|v| v.as_str())
-                            .and_then(parse_cpu_millicores)
-                            .unwrap_or(0.0);
-                        mem_bytes += c
-                            .pointer("/usage/memory")
-                            .and_then(|v| v.as_str())
-                            .and_then(parse_memory_bytes)
-                            .unwrap_or(0);
-                    }
+    let list = api.list(&ListParams::default()).await.map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for obj in list.items {
+        if let Ok(val) = serde_json::to_value(&obj) {
+            let Some(name) = val.pointer("/metadata/name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let ns = val
+                .pointer("/metadata/namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut cpu_m = 0.0;
+            let mut mem_bytes = 0u64;
+            if let Some(cs) = val.get("containers").and_then(|v| v.as_array()) {
+                for c in cs {
+                    cpu_m += c
+                        .pointer("/usage/cpu")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_cpu_millicores)
+                        .unwrap_or(0.0);
+                    mem_bytes += c
+                        .pointer("/usage/memory")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_memory_bytes)
+                        .unwrap_or(0);
                 }
-                let key = format!("{ns}/{name}");
-                map.insert(
-                    key,
-                    PodMetric {
-                        cpu_m,
-                        mem_bytes,
-                    },
-                );
             }
+            let key = format!("{ns}/{name}");
+            map.insert(
+                key,
+                PodMetric {
+                    cpu_m,
+                    mem_bytes,
+                },
+            );
         }
     }
-    map
+    Ok(map)
 }
 
 /// Fetch live per-container CPU (millicores) & Memory (bytes) metrics for a single Pod.
+pub async fn fetch_pod_container_metrics_result(
+    pool: &ClusterPool,
+    context: &str,
+    namespace: &str,
+    pod_name: &str,
+) -> Result<HashMap<String, (f64, u64)>, String> {
+    let client = pool.client_for(context).await.map_err(|e| e.to_string())?;
+    let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
+    let mut ar = kube::api::ApiResource::from_gvk(&gvk);
+    ar.plural = "pods".to_string();
+    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &ar);
+    let obj = api.get(pod_name).await.map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    if let Ok(val) = serde_json::to_value(&obj) {
+        if let Some(cs) = val.get("containers").and_then(|v| v.as_array()) {
+            for c in cs {
+                let Some(cname) = c.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let cpu_m = c
+                    .pointer("/usage/cpu")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_cpu_millicores)
+                    .unwrap_or(0.0);
+                let mem_b = c
+                    .pointer("/usage/memory")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_memory_bytes)
+                    .unwrap_or(0);
+                map.insert(cname.to_string(), (cpu_m, mem_b));
+            }
+        }
+    }
+    Ok(map)
+}
+
 pub async fn fetch_pod_container_metrics(
     pool: &ClusterPool,
     context: &str,
     namespace: &str,
     pod_name: &str,
 ) -> HashMap<String, (f64, u64)> {
-    let mut map = HashMap::new();
-    let Ok(client) = pool.client_for(context).await else {
-        return map;
-    };
-    let gvk = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
-    let mut ar = kube::api::ApiResource::from_gvk(&gvk);
-    ar.plural = "pods".to_string();
-    let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &ar);
-    if let Ok(obj) = api.get(pod_name).await {
-        if let Ok(val) = serde_json::to_value(&obj) {
-            if let Some(cs) = val.get("containers").and_then(|v| v.as_array()) {
-                for c in cs {
-                    let Some(cname) = c.get("name").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let cpu_m = c
-                        .pointer("/usage/cpu")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_cpu_millicores)
-                        .unwrap_or(0.0);
-                    let mem_b = c
-                        .pointer("/usage/memory")
-                        .and_then(|v| v.as_str())
-                        .and_then(parse_memory_bytes)
-                        .unwrap_or(0);
-                    map.insert(cname.to_string(), (cpu_m, mem_b));
-                }
-            }
-        }
-    }
-    map
+    fetch_pod_container_metrics_result(pool, context, namespace, pod_name)
+        .await
+        .unwrap_or_default()
 }

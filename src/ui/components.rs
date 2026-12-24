@@ -234,6 +234,39 @@ pub fn btn_ghost(id: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<
     )
 }
 
+/// 1:1 Aptakube Refresh Metrics button (`x_`):
+/// Ghost icon button (`size: xs, px-1`) composing Tabler `device-desktop-analytics` (20px)
+/// with an overlapping bottom-right `reload` badge (11px) on a `bg_default` cutout.
+pub fn btn_refresh_metrics(id: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<Div> {
+    btn_ghost(id, theme)
+        .relative()
+        .size(px(28.0))
+        .p_0()
+        .child(icon_svg("icons/device-desktop-analytics.svg", 19.0, theme.icon_muted))
+        .child(
+            div()
+                .absolute()
+                .bottom(px(2.0))
+                .right(px(2.0))
+                .size(px(12.0))
+                .rounded_full()
+                .bg(theme.bg_default)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_svg("icons/reload.svg", 10.0, theme.icon_default)),
+        )
+}
+
+/// 1:1 Aptakube Copy Permalink button (`QK`):
+/// Compact ghost icon button with Tabler `link` icon (16px).
+pub fn btn_copy_permalink(id: impl Into<SharedString>, theme: &ThemePalette) -> Stateful<Div> {
+    btn_ghost(id, theme)
+        .size(px(28.0))
+        .p_0()
+        .child(icon_svg("icons/link.svg", 16.0, theme.icon_muted))
+}
+
 pub fn card_container(theme: &ThemePalette) -> Div {
     div()
         .bg(theme.bg_card)

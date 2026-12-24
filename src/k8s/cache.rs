@@ -1,7 +1,9 @@
 use crate::k8s::contexts::ClusterPool;
 use crate::k8s::resources::{ResourceItem, ResourceSpec};
 use crate::k8s::runtime;
-use crate::k8s::watcher::{NodeMetric, PodMetric, fetch_node_metrics, fetch_pod_metrics};
+use crate::k8s::watcher::{
+    NodeMetric, PodMetric, fetch_node_metrics_result, fetch_pod_metrics_result,
+};
 use futures::StreamExt;
 use kube::api::{Api, DynamicObject};
 use kube::runtime::watcher::{Config as WatcherConfig, Event as WatchEvent, watcher};
@@ -726,6 +728,29 @@ impl ResourceStore {
             .map(|(_, m)| m.clone())
     }
 
+    /// Deduplicated TTL-cached NodeMetrics fetch with explicit Result for manual refresh toasts.
+    pub async fn fetch_node_metrics_cached_result(
+        &self,
+        pool: &ClusterPool,
+        context: &str,
+        max_age: Duration,
+    ) -> Result<HashMap<String, NodeMetric>, String> {
+        if !max_age.is_zero() {
+            if let Ok(guard) = self.node_metrics.read() {
+                if let Some((ts, cached)) = guard.get(context) {
+                    if ts.elapsed() < max_age {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+        }
+        let fresh = fetch_node_metrics_result(pool, context).await?;
+        if let Ok(mut guard) = self.node_metrics.write() {
+            guard.insert(context.to_string(), (Instant::now(), fresh.clone()));
+        }
+        Ok(fresh)
+    }
+
     /// Deduplicated TTL-cached NodeMetrics fetch shared across all views.
     pub async fn fetch_node_metrics_cached(
         &self,
@@ -733,18 +758,32 @@ impl ResourceStore {
         context: &str,
         max_age: Duration,
     ) -> HashMap<String, NodeMetric> {
-        if let Ok(guard) = self.node_metrics.read() {
-            if let Some((ts, cached)) = guard.get(context) {
-                if ts.elapsed() < max_age {
-                    return cached.clone();
+        self.fetch_node_metrics_cached_result(pool, context, max_age)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Deduplicated TTL-cached PodMetrics fetch with explicit Result for manual refresh toasts.
+    pub async fn fetch_pod_metrics_cached_result(
+        &self,
+        pool: &ClusterPool,
+        context: &str,
+        max_age: Duration,
+    ) -> Result<HashMap<String, PodMetric>, String> {
+        if !max_age.is_zero() {
+            if let Ok(guard) = self.pod_metrics.read() {
+                if let Some((ts, cached)) = guard.get(context) {
+                    if ts.elapsed() < max_age {
+                        return Ok(cached.clone());
+                    }
                 }
             }
         }
-        let fresh = fetch_node_metrics(pool, context).await;
-        if let Ok(mut guard) = self.node_metrics.write() {
+        let fresh = fetch_pod_metrics_result(pool, context, None).await?;
+        if let Ok(mut guard) = self.pod_metrics.write() {
             guard.insert(context.to_string(), (Instant::now(), fresh.clone()));
         }
-        fresh
+        Ok(fresh)
     }
 
     /// Deduplicated TTL-cached PodMetrics fetch shared across all views.
@@ -754,18 +793,9 @@ impl ResourceStore {
         context: &str,
         max_age: Duration,
     ) -> HashMap<String, PodMetric> {
-        if let Ok(guard) = self.pod_metrics.read() {
-            if let Some((ts, cached)) = guard.get(context) {
-                if ts.elapsed() < max_age {
-                    return cached.clone();
-                }
-            }
-        }
-        let fresh = fetch_pod_metrics(pool, context, None).await;
-        if let Ok(mut guard) = self.pod_metrics.write() {
-            guard.insert(context.to_string(), (Instant::now(), fresh.clone()));
-        }
-        fresh
+        self.fetch_pod_metrics_cached_result(pool, context, max_age)
+            .await
+            .unwrap_or_default()
     }
 }
 

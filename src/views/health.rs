@@ -4,7 +4,7 @@ use crate::k8s::resources::{ResourceItem, StatusSeverity, find_spec_by_path, hel
 use crate::k8s::runtime;
 use crate::theme::ThemePalette;
 use crate::ui::components::{
-    btn_ghost, card_container, empty_state, icon_svg, no_window_drag, status_badge, status_dot,
+    card_container, empty_state, icon_svg, no_window_drag, status_badge, status_dot,
     window_header_bar,
 };
 use crate::ui::namespace_picker::{NamespacePicker, NamespacePickerEvent};
@@ -318,7 +318,7 @@ impl HealthView {
             });
         }
 
-        // Compact top toolbar: [NamespacePicker] [Cluster | Namespaces] ... [Refresh]
+        // 1:1 Aptakube Health Overview top bar (`qC`): [NamespacePicker] [Cluster | Namespaces]
         let header = window_header_bar(
             div()
                 .flex()
@@ -389,12 +389,6 @@ impl HealthView {
                                 .child("Refreshing…"),
                         )
                     }),
-            )
-            .child(
-                btn_ghost("health-refresh", theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                    .child(icon_svg("icons/refresh.svg", 13.0, theme.icon_default))
-                    .child("Refresh"),
             );
 
         let mut body = div()

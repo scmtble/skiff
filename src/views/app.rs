@@ -583,7 +583,10 @@ impl SkiffApp {
                 tab.health = Some(cx.new(|cx| HealthView::new(pool, ctxs, nss, avail, theme, cx)));
             }
             TabContent::ResourcesOverview => {
-                tab.resources = Some(cx.new(|cx| ResourcesOverviewView::new(pool, ctxs, nss, avail, theme, cx)));
+                let metrics_iv = self.prefs.metrics_refresh_interval;
+                tab.resources = Some(cx.new(|cx| {
+                    ResourcesOverviewView::new(pool, ctxs, nss, avail, metrics_iv, theme, cx)
+                }));
             }
             TabContent::List { spec } => {
                 let sp = spec.clone();
@@ -593,8 +596,29 @@ impl SkiffApp {
                     .get(&sp.path)
                     .cloned()
                     .unwrap_or_default();
+                let saved_hidden = self
+                    .prefs
+                    .hidden_columns
+                    .get(&sp.path)
+                    .cloned()
+                    .unwrap_or_default();
                 let saved_sort = self.prefs.table_sorts.get(&sp.path).copied();
-                tab.list = Some(cx.new(|cx| ResourceListView::new(sp, pool, ctxs, nss, avail, saved_widths, saved_sort, theme, cx)));
+                let metrics_iv = self.prefs.metrics_refresh_interval;
+                tab.list = Some(cx.new(|cx| {
+                    ResourceListView::new(
+                        sp,
+                        pool,
+                        ctxs,
+                        nss,
+                        avail,
+                        saved_widths,
+                        saved_hidden,
+                        saved_sort,
+                        metrics_iv,
+                        theme,
+                        cx,
+                    )
+                }));
             }
             TabContent::Detail { context, namespace, name, spec, initial_subtab } => {
                 let (c, ns, nm, sp, st) = (context.clone(), namespace.clone(), name.clone(), spec.clone(), *initial_subtab);
@@ -605,7 +629,22 @@ impl SkiffApp {
                     .get(&sp.kind)
                     .copied()
                     .unwrap_or(false);
-                tab.detail = Some(cx.new(|cx| ResourceDetailView::new(pool, c, ns, nm, sp, st, &log_prefs, labels_collapsed, theme, cx)));
+                let metrics_iv = self.prefs.metrics_refresh_interval;
+                tab.detail = Some(cx.new(|cx| {
+                    ResourceDetailView::new(
+                        pool,
+                        c,
+                        ns,
+                        nm,
+                        sp,
+                        st,
+                        &log_prefs,
+                        labels_collapsed,
+                        metrics_iv,
+                        theme,
+                        cx,
+                    )
+                }));
             }
             TabContent::Compare { left, right } => {
                 let (l, r) = (left.clone(), right.clone());
@@ -1687,6 +1726,22 @@ impl SkiffApp {
                 self.prefs.save();
                 cx.notify();
             }
+            ModalAction::SetMetricsRefreshInterval(iv) => {
+                self.prefs.metrics_refresh_interval = iv;
+                self.prefs.save();
+                for tab in &self.tabs {
+                    if let Some(r) = &tab.resources {
+                        r.update(cx, |v, cx| v.set_metrics_interval(iv, cx));
+                    }
+                    if let Some(l) = &tab.list {
+                        l.update(cx, |v, cx| v.set_metrics_interval(iv, cx));
+                    }
+                    if let Some(d) = &tab.detail {
+                        d.update(cx, |v, cx| v.set_metrics_interval(iv, cx));
+                    }
+                }
+                cx.notify();
+            }
             ModalAction::SetLogFontSize(sz) => {
                 self.prefs.log_viewer.font_size = sz;
                 self.prefs.save();
@@ -1910,6 +1965,9 @@ impl SkiffApp {
                                         app.open_detail(context, namespace, name, sp, DetailSubTab::Overview, false, cx);
                                     }
                                 }
+                                ResourcesAction::Toast { title, message, is_error } => {
+                                    app.toast(if is_error { ToastKind::Error } else { ToastKind::Success }, title, message, cx);
+                                }
                             });
                         });
                     },
@@ -1923,13 +1981,11 @@ impl SkiffApp {
             let weak = app_weak.clone();
             let sb_w = self.sidebar.width_px;
             let top_off = if self.tabs.len() > 1 { 35.0 } else { 0.0 };
-            let active_pf_count = self.port_forwards.active_count();
             return l.update(cx, |view, cx| {
                 view.render_view(
                     multi,
                     sb_w,
                     top_off,
-                    active_pf_count,
                     &theme,
                     window,
                     move |action, window, cx| {
@@ -1974,25 +2030,6 @@ impl SkiffApp {
                                     });
                                     cx.notify();
                                 }
-                                ListAction::OpenPortForwardsModal => {
-                                    app.active_modal = Some(ActiveModal::PortForwards {
-                                        prefill_ctx: String::new(),
-                                        prefill_ns: String::new(),
-                                        prefill_kind: String::new(),
-                                        prefill_name: String::new(),
-                                        prefill_port: String::new(),
-                                    });
-                                    cx.notify();
-                                }
-                                ListAction::OpenSettings => {
-                                    app.active_modal = Some(ActiveModal::Settings(SettingsTab::General));
-                                    cx.notify();
-                                }
-                                ListAction::CycleTheme => {
-                                    app.prefs.theme = app.prefs.theme.cycle();
-                                    app.prefs.save();
-                                    app.refresh_theme(window, cx);
-                                }
                                 ListAction::Compare(left, right) => {
                                     app.open_in_new_tab(TabContent::Compare { left, right }, Vec::new(), true, cx);
                                 }
@@ -2007,9 +2044,20 @@ impl SkiffApp {
                                     }
                                     app.prefs.save();
                                 }
+                                ListAction::HiddenColumnsChanged { path, hidden } => {
+                                    if hidden.is_empty() {
+                                        app.prefs.hidden_columns.remove(&path);
+                                    } else {
+                                        app.prefs.hidden_columns.insert(path, hidden);
+                                    }
+                                    app.prefs.save();
+                                }
                                 ListAction::SortChanged { path, column, ascending } => {
                                     app.prefs.table_sorts.insert(path, TableSortPref { column, ascending });
                                     app.prefs.save();
+                                }
+                                ListAction::Toast { title, message, is_error } => {
+                                    app.toast(if is_error { ToastKind::Error } else { ToastKind::Success }, title, message, cx);
                                 }
                             });
                         });
@@ -2491,11 +2539,25 @@ impl Render for SkiffApp {
                     if let Some(h) = &tab.health {
                         h.update(cx, |v, cx| v.refresh(cx));
                     } else if let Some(r) = &tab.resources {
-                        r.update(cx, |v, cx| v.refresh(cx));
+                        r.update(cx, |v, cx| v.refresh_metrics_manual(cx));
                     } else if let Some(l) = &tab.list {
-                        l.update(cx, |v, cx| v.restart_watch(cx));
+                        let supports_m = ResourceListView::supports_metrics(&l.read(cx).spec.kind);
+                        l.update(cx, |v, cx| {
+                            if supports_m {
+                                v.refresh_metrics_manual(cx);
+                            } else {
+                                v.restart_watch(cx);
+                            }
+                        });
                     } else if let Some(d) = &tab.detail {
-                        d.update(cx, |v, cx| v.refresh(cx));
+                        let supports_m = ResourceDetailView::supports_metrics(&d.read(cx).spec.kind);
+                        d.update(cx, |v, cx| {
+                            if supports_m {
+                                v.refresh_metrics_manual(cx);
+                            } else {
+                                v.refresh(cx);
+                            }
+                        });
                     } else if let Some(c) = &tab.compare {
                         c.update(cx, |v, cx| v.refresh(cx));
                     }
